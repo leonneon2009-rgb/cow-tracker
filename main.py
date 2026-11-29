@@ -61,31 +61,61 @@ def fetch_html(url: str) -> str:
     return response.text
 
 
+GAME_LINK = re.compile(r"/(\d{8})/?$")
+DATE_TIME = r"\d{2}-\d{2}-\d{4}\s+\d{2}:\d{2}:\d{2}"
+
+
+def _row_text(anchor) -> str:
+    """Text of the widest container that still holds exactly this one game link (a table row / list item / div row)."""
+    best = anchor
+    node = anchor
+    while node.parent is not None and node.parent.name not in ("[document]", "html", "body"):
+        node = node.parent
+        ids = {
+            m.group(1)
+            for x in node.find_all("a", href=True)
+            for m in [GAME_LINK.search(x["href"].strip())]
+            if m
+        }
+        if len(ids) > 1:
+            break
+        best = node
+    return best.get_text(" ", strip=True)
+
+
 def parse_games_list(html: str):
-    """Return game records from links such as /10978252 (list or table layout)."""
+    """Return game records (id, server, scenario) from the Games List page."""
     soup = BeautifulSoup(html, "html.parser")
     games = {}
     for a in soup.find_all("a", href=True):
-        m = re.search(r"/(\d{8})/?$", a["href"].strip())
+        m = GAME_LINK.search(a["href"].strip())
         if not m:
             continue
         gid = m.group(1)
-        box = a.find_parent(["li", "tr"])
-        text = box.get_text(" ", strip=True) if box else ""
-        server = re.search(r"server:\s*(\S+)", text)
-        scen = re.search(r"Scenario:\s*(.+?)\.\s*Start Date", text)
-        games[gid] = {
-            "id": gid,
-            "server": server.group(1) if server else "Unknown",
-            "scenario": scen.group(1) if scen else "Unknown scenario",
-        }
+        text = _row_text(a)
+        text = text.split(gid, 1)[1] if gid in text else text
+
+        server, scenario = "Unknown", "Unknown scenario"
+        # table layout: <scrap date> <server> <scenario> <game day> <start date> ...
+        t = re.search(DATE_TIME + r"\s+(\S+)\s+(.+?)\s+\d+\s+" + DATE_TIME, text)
+        if t:
+            server, scenario = t.group(1), t.group(2).strip()
+        else:
+            # labelled layout: "server: EN - game day: 1, Scenario: X. Start Date: ..."
+            s1 = re.search(r"server:\s*(\S+)", text)
+            s2 = re.search(r"Scenario:\s*(.+?)\.\s*Start Date", text)
+            if s1:
+                server = s1.group(1)
+            if s2:
+                scenario = s2.group(1).strip()
+        games[gid] = {"id": gid, "server": server, "scenario": scenario}
     return list(games.values())
 
 
 def parse_game_players(html: str):
     """
-    Read the map's participant table by column names, not fixed column positions.
-    The site currently labels the relevant columns PlayerID, Name and Nation Name.
+    Read the map's participant table by column names, not fixed positions.
+    Relevant columns: PlayerID, Name, Nation Name, Alliance ("N/A" means no alliance).
     """
     soup = BeautifulSoup(html, "html.parser")
 
@@ -105,6 +135,7 @@ def parse_game_players(html: str):
 
         name_index = headers.index("name")
         nation_index = headers.index("nation name") if "nation name" in headers else None
+        alliance_index = headers.index("alliance") if "alliance" in headers else None
 
         players = []
         for row in rows[1:]:
@@ -120,17 +151,23 @@ def parse_game_players(html: str):
             if nation_index is not None and len(cells) > nation_index:
                 nation = cells[nation_index].get_text(" ", strip=True)
 
+            alliance = ""
+            if alliance_index is not None and len(cells) > alliance_index:
+                alliance = cells[alliance_index].get_text(" ", strip=True)
+                if alliance.strip().casefold() in ("n/a", "-", "none"):
+                    alliance = ""
+
             players.append({
                 "nickname": nickname,
                 "nickname_key": normalize_nickname(nickname),
-                "nation": nation
+                "nation": nation,
+                "alliance": alliance,
+                "alliance_key": normalize_nickname(alliance) if alliance else "",
             })
 
         return players
 
-    # Empty/missing table is not treated as a successful empty result:
-    # this avoids silently missing players if the website changes its HTML.
-    raise ValueError("Не найдена таблица участников с колонками PlayerID и Name.")
+    raise ValueError("Таблица игроков не найдена на странице игры.")
 
 
 # ---------------- STORAGE (Upstash Redis over HTTPS) ----------------
@@ -159,6 +196,10 @@ def hgetall(key):
 
 def nick_id(nickname: str) -> str:
     return hashlib.sha1(normalize_nickname(nickname).encode("utf-8")).hexdigest()[:10]
+
+
+def alliance_id(name: str) -> str:
+    return hashlib.sha1(("a|" + normalize_nickname(name)).encode("utf-8")).hexdigest()[:10]
 
 
 # ---------------- TELEGRAM ----------------
@@ -193,14 +234,20 @@ def send(chat_id, text, markup=None):
 
 BTN_ADD = "➕ Добавить ник"
 BTN_DEL = "➖ Удалить ник"
-BTN_LIST = "📋 Мои ники"
-BTN_MAPS = "🗺 Карты игрока"
+BTN_ADD_ALLY = "🛡 Добавить альянс"
+BTN_DEL_ALLY = "🗑 Удалить альянс"
+BTN_LIST = "📋 Мои цели"
+BTN_MAPS = "🗺 Карты"
 BTN_SCAN = "🔄 Проверить сейчас"
 BTN_STATUS = "ℹ️ Статус"
+
+# старые названия кнопок (чтобы прежняя клавиатура продолжала работать)
+LEGACY_BUTTONS = {"📋 Мои ники": BTN_LIST, "🗺 Карты игрока": BTN_MAPS}
 
 MENU = {
     "keyboard": [
         [{"text": BTN_ADD}, {"text": BTN_DEL}],
+        [{"text": BTN_ADD_ALLY}, {"text": BTN_DEL_ALLY}],
         [{"text": BTN_LIST}, {"text": BTN_MAPS}],
         [{"text": BTN_SCAN}, {"text": BTN_STATUS}],
     ],
@@ -209,10 +256,13 @@ MENU = {
 }
 
 
-def nick_buttons(prefix, icon, nicks):
+def target_buttons(nicks=None, allis=None, prefix_nick="maps", icon_nick="👤",
+                   prefix_ally="mapsa", icon_ally="🛡"):
     rows = []
-    for nid, display in sorted(nicks.items(), key=lambda kv: kv[1].casefold()):
-        rows.append([{"text": f"{icon} {display}"[:60], "callback_data": f"{prefix}:{nid}"}])
+    for nid, display in sorted((nicks or {}).items(), key=lambda kv: kv[1].casefold()):
+        rows.append([{"text": f"{icon_nick} {display}"[:60], "callback_data": f"{prefix_nick}:{nid}"}])
+    for aid, display in sorted((allis or {}).items(), key=lambda kv: kv[1].casefold()):
+        rows.append([{"text": f"{icon_ally} {display}"[:60], "callback_data": f"{prefix_ally}:{aid}"}])
     return {"inline_keyboard": rows}
 
 
@@ -257,11 +307,34 @@ def notify_match(owner, display, game, item):
     )
 
 
+def notify_alliance(owner, display, item, new_members):
+    members = item.get("members", [])
+    lines = [
+        "• " + m["nickname"] + (f" ({m['nation']})" if m.get("nation") else "")
+        for m in new_members[:15]
+    ]
+    if len(new_members) > 15:
+        lines.append(f"…и ещё {len(new_members) - 15}")
+    send(
+        owner,
+        "🛡 Альянс найден в карте!\n\n"
+        f"Альянс: {display}\n"
+        f"🗺 Карта: {item['scenario']}\n"
+        f"🌐 Сервер: {item['server']}\n"
+        f"🆔 Game ID: {item['id']}\n"
+        f"👥 Игроков альянса в карте: {len(members)}\n\n"
+        "Новые игроки:\n" + "\n".join(lines) + "\n\n"
+        f"🔗 {BASE_URL}/{item['id']}",
+    )
+
+
 def _scan():
     nicks = hgetall("cow:nicks")
-    if not nicks:
+    allis = hgetall("cow:allis")
+    if not nicks and not allis:
         return
     wanted = {normalize_nickname(display): nid for nid, display in nicks.items()}
+    wanted_allis = {normalize_nickname(display): aid for aid, display in allis.items()}
 
     try:
         games = parse_games_list(fetch_html(GAMES_URL))[:MAX_GAMES_PER_SCAN]
@@ -272,6 +345,7 @@ def _scan():
         return
 
     found = {nid: {} for nid in nicks}
+    found_a = {aid: {} for aid in allis}
     failed = set()
     read = 0
     for index, game in enumerate(games):
@@ -291,6 +365,15 @@ def _scan():
                     "server": game["server"],
                     "nation": p["nation"],
                 }
+            aid = wanted_allis.get(p["alliance_key"]) if p["alliance_key"] else None
+            if aid:
+                item = found_a[aid].setdefault(game["id"], {
+                    "id": game["id"],
+                    "scenario": game["scenario"],
+                    "server": game["server"],
+                    "members": [],
+                })
+                item["members"].append({"nickname": p["nickname"], "nation": p["nation"]})
         if index < len(games) - 1:
             time.sleep(REQUEST_DELAY_SECONDS)
 
@@ -315,6 +398,26 @@ def _scan():
             if r("SADD", f"cow:seen:{nid}", gid) == 1 and owner:
                 new_matches += 1
                 notify_match(owner, display, gid, item)
+
+    current_allis = hgetall("cow:allis")
+    for aid, display in current_allis.items():
+        if aid not in found_a:
+            continue
+        items = found_a[aid]
+        if failed:
+            old = json.loads(r("HGET", "cow:cur", aid) or "[]")
+            for it in old:
+                if it["id"] in failed and it["id"] not in items:
+                    items[it["id"]] = it
+        r("HSET", "cow:cur", aid, json.dumps(list(items.values()), ensure_ascii=False))
+        for gid, item in items.items():
+            new_members = []
+            for mem in item.get("members", []):
+                if r("SADD", f"cow:seen:{aid}", f"{gid}|{normalize_nickname(mem['nickname'])}") == 1:
+                    new_members.append(mem)
+            if new_members and owner:
+                new_matches += 1
+                notify_alliance(owner, display, item, new_members)
 
     r("SET", "cow:fails", "0")
     r("SET", "cow:last_ok", str(time.time()))
@@ -380,14 +483,40 @@ def maps_text(nid, display):
     return head + "\n\n".join(lines) + "\n\nДанные сайта могут отставать от игры."
 
 
+def alliance_maps_text(aid, display):
+    items = json.loads(r("HGET", "cow:cur", aid) or "[]")
+    last_ok = r("GET", "cow:last_ok")
+    head = f"🛡 Карты альянса {display}\nПроверено: {ago(last_ok)}\n\n"
+    if not last_ok:
+        return head + "Первая проверка ещё не завершилась. Подождите пару минут."
+    if not items:
+        return head + "Сейчас в отслеживаемых играх сайта игроков этого альянса не найдено."
+    lines = []
+    for n, it in enumerate(items, 1):
+        members = it.get("members", [])
+        names = ", ".join(
+            m["nickname"] + (f" ({m['nation']})" if m.get("nation") else "") for m in members[:8]
+        )
+        if len(members) > 8:
+            names += f" и ещё {len(members) - 8}"
+        lines.append(
+            f"{n}. {it['scenario']}\n"
+            f"   🌐 {it['server']}  👥 {len(members)}\n"
+            f"   {names}\n"
+            f"   🆔 {it['id']}  {BASE_URL}/{it['id']}"
+        )
+    return head + "\n\n".join(lines) + "\n\nДанные сайта могут отставать от игры."
+
+
 def status_text():
     stats = json.loads(r("GET", "cow:stats") or "{}")
     nicks = hgetall("cow:nicks")
+    allis = hgetall("cow:allis")
     last_ok = r("GET", "cow:last_ok")
     error = r("GET", "cow:last_error")
     text = (
         "ℹ️ Статус трекера\n\n"
-        f"Отслеживаемых ников: {len(nicks)}\n"
+        f"Отслеживаемых ников: {len(nicks)}, альянсов: {len(allis)}\n"
         f"Последняя успешная проверка: {ago(last_ok)}\n"
         f"Игр в списке сайта: {stats.get('listed', '—')}\n"
         f"Прочитано: {stats.get('read', '—')}, ошибок: {stats.get('errors', '—')}\n"
@@ -400,33 +529,38 @@ def status_text():
     return text
 
 
-def add_nicks(chat_id, raw_text):
+def add_targets(chat_id, raw_text, kind):
+    """kind: 'nick' or 'ally'"""
+    is_ally = kind == "ally"
+    hash_key = "cow:allis" if is_ally else "cow:nicks"
+    make_id = alliance_id if is_ally else nick_id
     names = [" ".join(line.split()) for line in raw_text.splitlines()]
     names = [n for n in names if n][:20]
     r("DEL", "cow:pending")
     if not names:
-        send(chat_id, "Ник пустой. Нажмите «➕ Добавить ник» и отправьте ник ещё раз.", MENU)
+        send(chat_id, "Пусто. Нажмите кнопку добавления и отправьте название ещё раз.", MENU)
         return
-    added, existed, too_long = [], [], []
+    added, existed, rejected = [], [], []
     for name in names:
-        if len(name) > 60:
-            too_long.append(name[:20] + "…")
+        if len(name) > 60 or (is_ally and name.casefold() in ("n/a", "none", "-")):
+            rejected.append(name[:20] + ("…" if len(name) > 20 else ""))
             continue
-        nid = nick_id(name)
-        if r("HEXISTS", "cow:nicks", nid):
+        tid = make_id(name)
+        if r("HEXISTS", hash_key, tid):
             existed.append(name)
         else:
-            r("HSET", "cow:nicks", nid, name)
+            r("HSET", hash_key, tid, name)
             added.append(name)
     parts = []
     if added:
-        parts.append("✅ Добавлено: " + ", ".join(added) +
-                     "\nПроверяю карты (около 2–3 минут). Если игрок сейчас в игре, пришлю уведомление.")
+        what = "альянс" if is_ally else "ник"
+        parts.append(f"✅ Добавлен {what}: " + ", ".join(added) +
+                     "\nПроверяю карты (около 2–3 минут). Если найду, пришлю уведомление.")
         FORCE_SCAN.set()
     if existed:
         parts.append("Уже отслеживается: " + ", ".join(existed))
-    if too_long:
-        parts.append("Слишком длинный ник (макс. 60 символов): " + ", ".join(too_long))
+    if rejected:
+        parts.append("Не подходит (слишком длинное или пустое значение): " + ", ".join(rejected))
     send(chat_id, "\n\n".join(parts), MENU)
 
 
@@ -438,6 +572,7 @@ def handle_message(msg):
     text = (msg.get("text") or "").strip()
     if not text:
         return
+    text = LEGACY_BUTTONS.get(text, text)
 
     owner = get_owner()
     command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
@@ -456,9 +591,10 @@ def handle_message(msg):
         r("DEL", "cow:pending")
         send(chat_id,
              "⚔️ Call of War Tracker\n\n"
-             "Я слежу за игроками по нику и присылаю уведомление, когда игрок появляется в новой карте.\n\n"
-             "Пользуйтесь кнопками внизу. Чтобы добавить ник, нажмите «➕ Добавить ник» и отправьте ник "
-             "(несколько ников: каждый с новой строки).",
+             "Я слежу за игроками (по нику) и за альянсами и присылаю уведомление, когда они появляются "
+             "в новой карте.\n\n"
+             "Пользуйтесь кнопками внизу. Чтобы добавить ник или альянс, нажмите нужную кнопку и отправьте "
+             "название (несколько: каждое с новой строки). Альянс пишите так же, как в колонке Alliance на сайте.",
              MENU)
         return
 
@@ -468,35 +604,61 @@ def handle_message(msg):
                       "Несколько ников: каждый с новой строки.")
         return
 
+    if text == BTN_ADD_ALLY:
+        r("SET", "cow:pending", "add_ally", "EX", "900")
+        send(chat_id, "Отправьте название альянса одним сообщением, точно как оно написано "
+                      "в колонке Alliance на странице игры на kr-cowstats.com.\n"
+                      "Несколько альянсов: каждый с новой строки.")
+        return
+
     if text == BTN_DEL:
         r("DEL", "cow:pending")
         nicks = hgetall("cow:nicks")
         if not nicks:
-            send(chat_id, "Список пуст. Добавьте ник кнопкой «➕ Добавить ник».", MENU)
+            send(chat_id, "Ников в списке нет.", MENU)
         else:
-            send(chat_id, "Какой ник удалить?", nick_buttons("del", "❌", nicks))
+            send(chat_id, "Какой ник удалить?", target_buttons(nicks=nicks, prefix_nick="del", icon_nick="❌"))
+        return
+
+    if text == BTN_DEL_ALLY:
+        r("DEL", "cow:pending")
+        allis = hgetall("cow:allis")
+        if not allis:
+            send(chat_id, "Альянсов в списке нет.", MENU)
+        else:
+            send(chat_id, "Какой альянс удалить?", target_buttons(allis=allis, prefix_ally="dela", icon_ally="❌"))
         return
 
     if text == BTN_LIST:
         r("DEL", "cow:pending")
         nicks = hgetall("cow:nicks")
-        if not nicks:
-            send(chat_id, "Список пуст. Добавьте ник кнопкой «➕ Добавить ник».", MENU)
+        allis = hgetall("cow:allis")
+        if not nicks and not allis:
+            send(chat_id, "Список пуст. Добавьте ник или альянс кнопками внизу.", MENU)
         else:
-            names = sorted(nicks.values(), key=str.casefold)
-            send(chat_id, "📋 Отслеживаемые ники:\n\n" + "\n".join(f"• {n}" for n in names), MENU)
+            parts = []
+            if nicks:
+                parts.append("👤 Игроки:\n" + "\n".join(f"• {n}" for n in sorted(nicks.values(), key=str.casefold)))
+            if allis:
+                parts.append("🛡 Альянсы:\n" + "\n".join(f"• {n}" for n in sorted(allis.values(), key=str.casefold)))
+            send(chat_id, "📋 Что отслеживается\n\n" + "\n\n".join(parts), MENU)
         return
 
     if text == BTN_MAPS:
         r("DEL", "cow:pending")
         nicks = hgetall("cow:nicks")
-        if not nicks:
-            send(chat_id, "Список пуст. Добавьте ник кнопкой «➕ Добавить ник».", MENU)
-        elif len(nicks) == 1:
-            nid, display = next(iter(nicks.items()))
-            send(chat_id, maps_text(nid, display), MENU)
+        allis = hgetall("cow:allis")
+        if not nicks and not allis:
+            send(chat_id, "Список пуст. Добавьте ник или альянс кнопками внизу.", MENU)
+        elif len(nicks) + len(allis) == 1:
+            if nicks:
+                nid, display = next(iter(nicks.items()))
+                send(chat_id, maps_text(nid, display), MENU)
+            else:
+                aid, display = next(iter(allis.items()))
+                send(chat_id, alliance_maps_text(aid, display), MENU)
         else:
-            send(chat_id, "Чьи карты показать?", nick_buttons("maps", "🗺", nicks))
+            send(chat_id, "Чьи карты показать?", target_buttons(nicks=nicks, allis=allis))
         return
 
     if text == BTN_SCAN:
@@ -518,11 +680,15 @@ def handle_message(msg):
         send(chat_id, "Пользуйтесь кнопками внизу или отправьте /menu.", MENU)
         return
 
-    if r("GET", "cow:pending") == "add":
-        add_nicks(chat_id, text)
+    pending = r("GET", "cow:pending")
+    if pending == "add":
+        add_targets(chat_id, text, "nick")
+        return
+    if pending == "add_ally":
+        add_targets(chat_id, text, "ally")
         return
 
-    send(chat_id, "Не понял. Чтобы добавить ник, нажмите «➕ Добавить ник».", MENU)
+    send(chat_id, "Не понял. Чтобы добавить ник или альянс, нажмите кнопку внизу.", MENU)
 
 
 def handle_callback(cb):
@@ -531,24 +697,29 @@ def handle_callback(cb):
     tg("answerCallbackQuery", callback_query_id=cb.get("id"))
     if chat_id is None or str(get_owner()) != str(chat_id):
         return
-    kind, _, nid = (cb.get("data") or "").partition(":")
-    nicks = hgetall("cow:nicks")
-    display = nicks.get(nid)
+    kind, _, tid = (cb.get("data") or "").partition(":")
+    message_id = message.get("message_id")
 
-    if kind == "del":
+    if kind in ("del", "dela"):
+        hash_key = "cow:allis" if kind == "dela" else "cow:nicks"
+        display = hgetall(hash_key).get(tid)
         if display is None:
-            text = "Этот ник уже удалён."
+            text = "Уже удалено."
         else:
-            r("HDEL", "cow:nicks", nid)
-            r("HDEL", "cow:cur", nid)
-            r("DEL", f"cow:seen:{nid}")
-            text = f"🗑 Удалён: {display}"
-        tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"), text=text)
-    elif kind == "maps":
+            r("HDEL", hash_key, tid)
+            r("HDEL", "cow:cur", tid)
+            r("DEL", f"cow:seen:{tid}")
+            text = f"🗑 Удалено: {display}"
+        tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text)
+    elif kind in ("maps", "mapsa"):
+        hash_key = "cow:allis" if kind == "mapsa" else "cow:nicks"
+        display = hgetall(hash_key).get(tid)
         if display is None:
-            send(chat_id, "Этот ник уже удалён.", MENU)
+            send(chat_id, "Уже удалено.", MENU)
+        elif kind == "mapsa":
+            send(chat_id, alliance_maps_text(tid, display), MENU)
         else:
-            send(chat_id, maps_text(nid, display), MENU)
+            send(chat_id, maps_text(tid, display), MENU)
 
 
 def handle_update(update):
