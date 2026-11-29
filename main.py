@@ -30,8 +30,23 @@ BASE_URL = "https://kr-cowstats.com"
 GAMES_URL = f"{BASE_URL}/games_list"
 REQUEST_TIMEOUT = 20
 REQUEST_DELAY_SECONDS = 0.8
-MAX_GAMES_PER_SCAN = 150
+MAX_GAMES_PER_SCAN = int(os.getenv("MAX_GAMES_PER_SCAN", "400"))
+# Which maps to scan. Several filters separated by "|"; "all" scans everything.
+_filter_raw = os.getenv("SCENARIO_FILTER", "World at War [x4]").strip()
+SCENARIO_FILTERS = (
+    [] if _filter_raw.lower() in ("", "all", "*")
+    else [s.strip().casefold() for s in _filter_raw.split("|") if s.strip()]
+)
 HEADERS = {"User-Agent": "CallOfWarTracker/2.0 (personal tracking bot)"}
+
+# Games (by scenario text) whose appearance in the list should trigger a notification, e.g. x24 speed.
+WATCH_PATTERNS = [s.strip().casefold() for s in os.getenv("WATCH_PATTERN", "[x24]").split("|") if s.strip()]
+WATCH_INTERVAL = int(os.getenv("WATCH_INTERVAL_MINUTES", "5")) * 60
+# What counts as "x4 games" in the "Игры сейчас" counter (same as the scan filter by default).
+X4_PATTERNS = SCENARIO_FILTERS or ["world at war [x4]"]
+WATCH_LABEL = " | ".join(s.strip() for s in os.getenv("WATCH_PATTERN", "[x24]").split("|") if s.strip())
+X4_LABEL = (" | ".join(s.strip() for s in _filter_raw.split("|") if s.strip())
+            if SCENARIO_FILTERS else "World at War [x4]")
 
 WEBHOOK_PATH = "/tg"
 SECRET = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:40]
@@ -96,10 +111,17 @@ def parse_games_list(html: str):
         text = text.split(gid, 1)[1] if gid in text else text
 
         server, scenario = "Unknown", "Unknown scenario"
-        # table layout: <scrap date> <server> <scenario> <game day> <start date> ...
-        t = re.search(DATE_TIME + r"\s+(\S+)\s+(.+?)\s+\d+\s+" + DATE_TIME, text)
+        day = start = slots = power = None
+        # table layout: <scrap date> <server> <scenario> <game day> <start date> <open slots> <avg power>
+        t = re.search(
+            DATE_TIME + r"\s+(\S+)\s+(.+?)\s+(\d+)\s+(" + DATE_TIME + r")(?:\s+(\d+))?(?:\s+(\d+(?:\.\d+)?))?",
+            text,
+        )
         if t:
             server, scenario = t.group(1), t.group(2).strip()
+            day, start = int(t.group(3)), t.group(4)
+            slots = int(t.group(5)) if t.group(5) else None
+            power = t.group(6)
         else:
             # labelled layout: "server: EN - game day: 1, Scenario: X. Start Date: ..."
             s1 = re.search(r"server:\s*(\S+)", text)
@@ -108,7 +130,8 @@ def parse_games_list(html: str):
                 server = s1.group(1)
             if s2:
                 scenario = s2.group(1).strip()
-        games[gid] = {"id": gid, "server": server, "scenario": scenario}
+        games[gid] = {"id": gid, "server": server, "scenario": scenario,
+                      "day": day, "start": start, "slots": slots, "power": power}
     return list(games.values())
 
 
@@ -236,6 +259,8 @@ BTN_ADD = "➕ Добавить ник"
 BTN_DEL = "➖ Удалить ник"
 BTN_ADD_ALLY = "🛡 Добавить альянс"
 BTN_DEL_ALLY = "🗑 Удалить альянс"
+BTN_GAMES = "📊 Игры сейчас"
+BTN_WATCH = "🔔 Новые игры x24"
 BTN_LIST = "📋 Мои цели"
 BTN_MAPS = "🗺 Карты"
 BTN_SCAN = "🔄 Проверить сейчас"
@@ -248,6 +273,7 @@ MENU = {
     "keyboard": [
         [{"text": BTN_ADD}, {"text": BTN_DEL}],
         [{"text": BTN_ADD_ALLY}, {"text": BTN_DEL_ALLY}],
+        [{"text": BTN_GAMES}, {"text": BTN_WATCH}],
         [{"text": BTN_LIST}, {"text": BTN_MAPS}],
         [{"text": BTN_SCAN}, {"text": BTN_STATUS}],
     ],
@@ -337,9 +363,17 @@ def _scan():
     wanted_allis = {normalize_nickname(display): aid for aid, display in allis.items()}
 
     try:
-        games = parse_games_list(fetch_html(GAMES_URL))[:MAX_GAMES_PER_SCAN]
-        if not games:
+        all_games = parse_games_list(fetch_html(GAMES_URL))
+        if not all_games:
             raise RuntimeError("На странице Games List не найдено игр (возможно, сменилась разметка).")
+        if SCENARIO_FILTERS:
+            if all(g["scenario"] == "Unknown scenario" for g in all_games):
+                raise RuntimeError("Не удалось прочитать названия карт в списке игр (возможно, сменилась разметка).")
+            games = [g for g in all_games
+                     if any(f in g["scenario"].casefold() for f in SCENARIO_FILTERS)]
+        else:
+            games = all_games
+        games = games[:MAX_GAMES_PER_SCAN]
     except Exception as exc:
         register_failure(str(exc))
         return
@@ -377,7 +411,7 @@ def _scan():
         if index < len(games) - 1:
             time.sleep(REQUEST_DELAY_SECONDS)
 
-    if read == 0:
+    if read == 0 and games:
         register_failure("Не удалось прочитать ни одной страницы игры.")
         return
 
@@ -421,7 +455,7 @@ def _scan():
 
     r("SET", "cow:fails", "0")
     r("SET", "cow:last_ok", str(time.time()))
-    r("SET", "cow:stats", json.dumps({"listed": len(games), "read": read, "errors": len(failed)}))
+    r("SET", "cow:stats", json.dumps({"listed": len(games), "total": len(all_games), "read": read, "errors": len(failed)}))
     log.info("Scan ok: listed=%s read=%s errors=%s new=%s", len(games), read, len(failed), new_matches)
 
 
@@ -464,6 +498,143 @@ def scan_loop():
 
 
 # ---------------- BOT LOGIC ----------------
+
+# ---------------- GAMES COUNTER AND NEW-GAME WATCH ----------------
+
+def game_matches(game, patterns):
+    scenario = game["scenario"].casefold()
+    return any(p in scenario for p in patterns)
+
+
+def server_code(server: str) -> str:
+    m = re.match(r"[A-Za-z]+", server or "")
+    return m.group(0) if m else (server or "?")
+
+
+def fetch_games_live():
+    games = parse_games_list(fetch_html(GAMES_URL))
+    if not games:
+        raise RuntimeError("на странице списка игр ничего не найдено")
+    if all(g["scenario"] == "Unknown scenario" for g in games):
+        raise RuntimeError("не удалось прочитать названия карт (возможно, сменилась разметка сайта)")
+    return games
+
+
+def section_text(title, games):
+    if not games:
+        return f"{title}: сейчас игр нет."
+    open_games = [g for g in games if (g.get("slots") or 0) > 0]
+    free = sum(g.get("slots") or 0 for g in games)
+    counts = {}
+    for g in games:
+        code = server_code(g["server"])
+        counts[code] = counts.get(code, 0) + 1
+    servers = ", ".join(f"{c} {n}" for c, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+    return (f"{title}: {len(games)} игр\n"
+            f"   со свободными местами: {len(open_games)} (мест всего: {free})\n"
+            f"   серверы: {servers}")
+
+
+def games_now_text():
+    try:
+        games = fetch_games_live()
+    except Exception as exc:
+        return f"Не удалось получить список игр с сайта: {str(exc)[:150]}", None
+    x4 = [g for g in games if game_matches(g, X4_PATTERNS)]
+    x24 = [g for g in games if game_matches(g, WATCH_PATTERNS)]
+    text = (
+        f"📊 Игры сейчас (в списке сайта всего {len(games)})\n\n"
+        + section_text(f"⚔️ {X4_LABEL}", x4) + "\n\n"
+        + section_text(f"⏩ {WATCH_LABEL}", x24) + "\n\n"
+        "Список сайта обновляется с задержкой."
+    )
+    markup = {"inline_keyboard": [[
+        {"text": "📋 Список x4", "callback_data": "g:x4"},
+        {"text": "📋 Список x24", "callback_data": "g:watch"},
+    ]]}
+    return text, markup
+
+
+def games_list_text(kind):
+    patterns = X4_PATTERNS if kind == "x4" else WATCH_PATTERNS
+    title = X4_LABEL if kind == "x4" else WATCH_LABEL
+    try:
+        games = [g for g in fetch_games_live() if game_matches(g, patterns)]
+    except Exception as exc:
+        return f"Не удалось получить список игр с сайта: {str(exc)[:150]}"
+    if not games:
+        return f"{title}: сейчас игр нет."
+    games.sort(key=lambda g: (-(g.get("slots") or 0), g["id"]))
+    lines = []
+    for g in games[:30]:
+        day = f"день {g['day']}" if g.get("day") is not None else "день ?"
+        free = g["slots"] if g.get("slots") is not None else "?"
+        lines.append(f"{g['id']} · {server_code(g['server'])} · {day} · свободно {free}")
+    extra = f"\n…и ещё {len(games) - 30}" if len(games) > 30 else ""
+    return f"📋 {title}: {len(games)} игр (сначала с наибольшим числом свободных мест)\n\n" + "\n".join(lines) + extra
+
+
+def watch_enabled():
+    return r("GET", "cow:watch24") == "1"
+
+
+def watch_panel(extra=""):
+    on = watch_enabled()
+    label = WATCH_LABEL
+    text = (f"🔔 Новые игры {label}\n\n"
+            f"Уведомления: {'ВКЛЮЧЕНЫ ✅' if on else 'выключены'}\n"
+            f"Список игр проверяется раз в {WATCH_INTERVAL // 60} мин. "
+            "Когда в списке сайта появляется новая такая игра, я пришлю сообщение." + extra)
+    markup = {"inline_keyboard": [
+        [{"text": "🔕 Выключить" if on else "✅ Включить", "callback_data": "w:off" if on else "w:on"}],
+        [{"text": "📋 Показать игры сейчас", "callback_data": "g:watch"}],
+    ]}
+    return text, markup
+
+
+def notify_new_games(owner, games):
+    if len(games) <= 5:
+        for g in games:
+            free = g["slots"] if g.get("slots") is not None else "—"
+            send(
+                owner,
+                "⏩ Новая игра в списке!\n\n"
+                f"🗺 Карта: {g['scenario']}\n"
+                f"🌐 Сервер: {g['server']}\n"
+                f"👥 Свободных мест: {free}\n"
+                f"🕒 Старт: {g.get('start') or '—'}\n"
+                f"🆔 Game ID: {g['id']}\n\n"
+                f"🔗 {BASE_URL}/{g['id']}",
+            )
+    else:
+        lines = [f"• {g['id']} · {server_code(g['server'])} · {g['scenario']} · мест {g.get('slots', '—')}"
+                 for g in games[:25]]
+        send(owner, f"⏩ Новых игр в списке: {len(games)}\n\n" + "\n".join(lines))
+
+
+def check_new_games(silent=False):
+    """Compare the list with what was already seen. silent=True only remembers current games."""
+    games = [g for g in fetch_games_live() if game_matches(g, WATCH_PATTERNS)]
+    new = [g for g in games if r("SADD", "cow:seen_games", g["id"]) == 1]
+    if not silent and new:
+        owner = get_owner()
+        if owner:
+            notify_new_games(owner, new)
+    return len(games)
+
+
+def watch_loop():
+    while True:
+        try:
+            if watch_enabled():
+                last = float(r("GET", "cow:last_watch") or 0)
+                if time.time() - last >= WATCH_INTERVAL:
+                    r("SET", "cow:last_watch", str(time.time()))
+                    check_new_games()
+        except Exception:
+            log.exception("watch_loop error")
+        time.sleep(30)
+
 
 def maps_text(nid, display):
     items = json.loads(r("HGET", "cow:cur", nid) or "[]")
@@ -518,9 +689,11 @@ def status_text():
         "ℹ️ Статус трекера\n\n"
         f"Отслеживаемых ников: {len(nicks)}, альянсов: {len(allis)}\n"
         f"Последняя успешная проверка: {ago(last_ok)}\n"
-        f"Игр в списке сайта: {stats.get('listed', '—')}\n"
+        f"Фильтр карт: {' | '.join(SCENARIO_FILTERS) if SCENARIO_FILTERS else 'все карты'}\n"
+        f"Игр в списке сайта: {stats.get('total', '—')}, проверяется: {stats.get('listed', '—')}\n"
         f"Прочитано: {stats.get('read', '—')}, ошибок: {stats.get('errors', '—')}\n"
-        f"Интервал проверки: {SCAN_INTERVAL // 60} мин"
+        f"Интервал проверки: {SCAN_INTERVAL // 60} мин\n"
+        f"Уведомления о новых играх {WATCH_LABEL}: {'вкл' if watch_enabled() else 'выкл'}"
     )
     if SCAN_LOCK.locked():
         text += "\n⏳ Сейчас идёт проверка"
@@ -592,7 +765,8 @@ def handle_message(msg):
         send(chat_id,
              "⚔️ Call of War Tracker\n\n"
              "Я слежу за игроками (по нику) и за альянсами и присылаю уведомление, когда они появляются "
-             "в новой карте.\n\n"
+             "в новой карте. Кнопка «📊 Игры сейчас» показывает, сколько игр x4 и x24 в списке, а «🔔 Новые игры x24» "
+             "включает уведомления о появлении новых игр.\n\n"
              "Пользуйтесь кнопками внизу. Чтобы добавить ник или альянс, нажмите нужную кнопку и отправьте "
              "название (несколько: каждое с новой строки). Альянс пишите так же, как в колонке Alliance на сайте.",
              MENU)
@@ -661,6 +835,18 @@ def handle_message(msg):
             send(chat_id, "Чьи карты показать?", target_buttons(nicks=nicks, allis=allis))
         return
 
+    if text == BTN_GAMES:
+        r("DEL", "cow:pending")
+        body_text, markup = games_now_text()
+        send(chat_id, body_text, markup)
+        return
+
+    if text == BTN_WATCH:
+        r("DEL", "cow:pending")
+        body_text, markup = watch_panel()
+        send(chat_id, body_text, markup)
+        return
+
     if text == BTN_SCAN:
         r("DEL", "cow:pending")
         if SCAN_LOCK.locked():
@@ -711,6 +897,22 @@ def handle_callback(cb):
             r("DEL", f"cow:seen:{tid}")
             text = f"🗑 Удалено: {display}"
         tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text)
+    elif kind == "w":
+        extra = ""
+        if tid == "on":
+            try:
+                n = check_new_games(silent=True)
+                extra = f"\n\nСейчас в списке таких игр: {n}. О них уведомлять не буду, только о новых."
+            except Exception as exc:
+                extra = f"\n\n⚠️ Не удалось прочитать список игр сейчас ({str(exc)[:100]}), попробую позже."
+            r("SET", "cow:watch24", "1")
+            r("SET", "cow:last_watch", str(time.time()))
+        elif tid == "off":
+            r("SET", "cow:watch24", "0")
+        text, markup = watch_panel(extra)
+        tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
+    elif kind == "g":
+        send(chat_id, games_list_text("x4" if tid == "x4" else "watch"), MENU)
     elif kind in ("maps", "mapsa"):
         hash_key = "cow:allis" if kind == "mapsa" else "cow:nicks"
         display = hgetall(hash_key).get(tid)
@@ -810,6 +1012,7 @@ def main():
     if missing:
         raise RuntimeError("Не заданы переменные окружения: " + ", ".join(missing))
     threading.Thread(target=scan_loop, daemon=True).start()
+    threading.Thread(target=watch_loop, daemon=True).start()
     if PUBLIC_URL:
         threading.Thread(target=setup_webhook, daemon=True).start()
     else:
