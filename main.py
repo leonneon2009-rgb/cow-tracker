@@ -9,6 +9,7 @@ import re
 import json
 import time
 import hashlib
+import secrets
 import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,6 +48,9 @@ X4_PATTERNS = SCENARIO_FILTERS or ["world at war [x4]"]
 WATCH_LABEL = " | ".join(s.strip() for s in os.getenv("WATCH_PATTERN", "[x24]").split("|") if s.strip())
 X4_LABEL = (" | ".join(s.strip() for s in _filter_raw.split("|") if s.strip())
             if SCENARIO_FILTERS else "World at War [x4]")
+
+FORCE_COOLDOWN = int(os.getenv("FORCE_COOLDOWN_SECONDS", "120"))   # min pause between manual scans
+MAX_USERS = int(os.getenv("MAX_USERS", "20"))                       # invited people, besides the owner
 
 WEBHOOK_PATH = "/tg"
 SECRET = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:40]
@@ -265,6 +269,7 @@ BTN_LIST = "📋 Мои цели"
 BTN_MAPS = "🗺 Карты"
 BTN_SCAN = "🔄 Проверить сейчас"
 BTN_STATUS = "ℹ️ Статус"
+BTN_ACCESS = "👥 Доступ"
 
 # старые названия кнопок (чтобы прежняя клавиатура продолжала работать)
 LEGACY_BUTTONS = {"📋 Мои ники": BTN_LIST, "🗺 Карты игрока": BTN_MAPS}
@@ -280,6 +285,13 @@ MENU = {
     "resize_keyboard": True,
     "is_persistent": True,
 }
+
+
+def menu(chat_id):
+    """The owner gets one extra button for managing access."""
+    if is_owner(chat_id):
+        return {**MENU, "keyboard": MENU["keyboard"] + [[{"text": BTN_ACCESS}]]}
+    return MENU
 
 
 def target_buttons(nicks=None, allis=None, prefix_nick="maps", icon_nick="👤",
@@ -305,8 +317,70 @@ def ago(ts):
 
 # ---------------- SCANNER ----------------
 
+_OWNER_CACHE = {}
+_BOT_NAME = {}
+
+
 def get_owner():
-    return OWNER_ENV or r("GET", "cow:owner")
+    if OWNER_ENV:
+        return OWNER_ENV
+    if "v" not in _OWNER_CACHE:
+        val = r("GET", "cow:owner")
+        if val is None:
+            return None
+        _OWNER_CACHE["v"] = val
+    return _OWNER_CACHE["v"]
+
+
+def is_owner(uid):
+    owner = get_owner()
+    return owner is not None and str(owner) == str(uid)
+
+
+def is_authorized(uid):
+    return is_owner(uid) or bool(r("HEXISTS", "cow:users", str(uid)))
+
+
+def K(uid, name):
+    """Redis key for one person's own data. The owner keeps the original keys (cow:nicks ...)."""
+    return f"cow:{name}" if is_owner(uid) else f"cow:u{uid}:{name}"
+
+
+def all_users():
+    owner = get_owner()
+    users = [str(owner)] if owner else []
+    users += [u for u in hgetall("cow:users") if u != str(owner)]
+    return users
+
+
+def user_label(user):
+    name = " ".join(x for x in (user.get("first_name"), user.get("last_name")) if x)
+    username = user.get("username")
+    if name and username:
+        return f"{name} (@{username})"
+    return name or (f"@{username}" if username else str(user.get("id", "?")))
+
+
+def bot_username():
+    if "v" not in _BOT_NAME:
+        me = tg("getMe")
+        if not me or not me.get("username"):
+            return None
+        _BOT_NAME["v"] = me["username"]
+    return _BOT_NAME["v"]
+
+
+def remove_user(uid):
+    uid = str(uid)
+    if is_owner(uid):
+        return
+    for hash_name in ("nicks", "allis"):
+        for tid in hgetall(K(uid, hash_name)):
+            r("DEL", K(uid, f"seen:{tid}"))
+    for name in ("nicks", "allis", "cur", "pending"):
+        r("DEL", K(uid, name))
+    r("SREM", "cow:watchers", uid)
+    r("HDEL", "cow:users", uid)
 
 
 def register_failure(reason):
@@ -355,12 +429,20 @@ def notify_alliance(owner, display, item, new_members):
 
 
 def _scan():
-    nicks = hgetall("cow:nicks")
-    allis = hgetall("cow:allis")
-    if not nicks and not allis:
+    targets = {}
+    for uid in all_users():
+        nicks, allis = hgetall(K(uid, "nicks")), hgetall(K(uid, "allis"))
+        if nicks or allis:
+            targets[uid] = (nicks, allis)
+    if not targets:
         return
-    wanted = {normalize_nickname(display): nid for nid, display in nicks.items()}
-    wanted_allis = {normalize_nickname(display): aid for aid, display in allis.items()}
+
+    wanted_nick, wanted_ally = {}, {}
+    for uid, (nicks, allis) in targets.items():
+        for nid, display in nicks.items():
+            wanted_nick.setdefault(normalize_nickname(display), []).append((uid, nid))
+        for aid, display in allis.items():
+            wanted_ally.setdefault(normalize_nickname(display), []).append((uid, aid))
 
     try:
         all_games = parse_games_list(fetch_html(GAMES_URL))
@@ -378,8 +460,8 @@ def _scan():
         register_failure(str(exc))
         return
 
-    found = {nid: {} for nid in nicks}
-    found_a = {aid: {} for aid in allis}
+    found_n = {(uid, nid): {} for uid, (nicks, _) in targets.items() for nid in nicks}
+    found_a = {(uid, aid): {} for uid, (_, allis) in targets.items() for aid in allis}
     failed = set()
     read = 0
     for index, game in enumerate(games):
@@ -391,23 +473,22 @@ def _scan():
             failed.add(game["id"])
             log.warning("Игра %s не прочитана: %s", game["id"], exc)
         for p in players:
-            nid = wanted.get(p["nickname_key"])
-            if nid:
-                found[nid][game["id"]] = {
+            for key in wanted_nick.get(p["nickname_key"], []):
+                found_n[key][game["id"]] = {
                     "id": game["id"],
                     "scenario": game["scenario"],
                     "server": game["server"],
                     "nation": p["nation"],
                 }
-            aid = wanted_allis.get(p["alliance_key"]) if p["alliance_key"] else None
-            if aid:
-                item = found_a[aid].setdefault(game["id"], {
-                    "id": game["id"],
-                    "scenario": game["scenario"],
-                    "server": game["server"],
-                    "members": [],
-                })
-                item["members"].append({"nickname": p["nickname"], "nation": p["nation"]})
+            if p["alliance_key"]:
+                for key in wanted_ally.get(p["alliance_key"], []):
+                    item = found_a[key].setdefault(game["id"], {
+                        "id": game["id"],
+                        "scenario": game["scenario"],
+                        "server": game["server"],
+                        "members": [],
+                    })
+                    item["members"].append({"nickname": p["nickname"], "nation": p["nation"]})
         if index < len(games) - 1:
             time.sleep(REQUEST_DELAY_SECONDS)
 
@@ -415,48 +496,49 @@ def _scan():
         register_failure("Не удалось прочитать ни одной страницы игры.")
         return
 
-    owner = get_owner()
-    current = hgetall("cow:nicks")  # ники могли измениться во время проверки
     new_matches = 0
-    for nid, display in current.items():
-        if nid not in found:
-            continue  # добавлен во время проверки: попадёт в следующую
-        items = found[nid]
-        if failed:
-            old = json.loads(r("HGET", "cow:cur", nid) or "[]")
-            for it in old:
-                if it["id"] in failed and it["id"] not in items:
-                    items[it["id"]] = it
-        r("HSET", "cow:cur", nid, json.dumps(list(items.values()), ensure_ascii=False))
-        for gid, item in items.items():
-            if r("SADD", f"cow:seen:{nid}", gid) == 1 and owner:
-                new_matches += 1
-                notify_match(owner, display, gid, item)
-
-    current_allis = hgetall("cow:allis")
-    for aid, display in current_allis.items():
-        if aid not in found_a:
+    for uid in targets:
+        if not is_authorized(uid):      # доступ могли отозвать во время проверки
             continue
-        items = found_a[aid]
-        if failed:
-            old = json.loads(r("HGET", "cow:cur", aid) or "[]")
-            for it in old:
-                if it["id"] in failed and it["id"] not in items:
-                    items[it["id"]] = it
-        r("HSET", "cow:cur", aid, json.dumps(list(items.values()), ensure_ascii=False))
-        for gid, item in items.items():
-            new_members = []
-            for mem in item.get("members", []):
-                if r("SADD", f"cow:seen:{aid}", f"{gid}|{normalize_nickname(mem['nickname'])}") == 1:
-                    new_members.append(mem)
-            if new_members and owner:
-                new_matches += 1
-                notify_alliance(owner, display, item, new_members)
+        cur_key = K(uid, "cur")
+        for nid, display in hgetall(K(uid, "nicks")).items():
+            key = (uid, nid)
+            if key not in found_n:
+                continue  # добавлен во время проверки: попадёт в следующую
+            items = found_n[key]
+            if failed:
+                for it in json.loads(r("HGET", cur_key, nid) or "[]"):
+                    if it["id"] in failed and it["id"] not in items:
+                        items[it["id"]] = it
+            r("HSET", cur_key, nid, json.dumps(list(items.values()), ensure_ascii=False))
+            for gid, item in items.items():
+                if r("SADD", K(uid, f"seen:{nid}"), gid) == 1:
+                    new_matches += 1
+                    notify_match(uid, display, gid, item)
+        for aid, display in hgetall(K(uid, "allis")).items():
+            key = (uid, aid)
+            if key not in found_a:
+                continue
+            items = found_a[key]
+            if failed:
+                for it in json.loads(r("HGET", cur_key, aid) or "[]"):
+                    if it["id"] in failed and it["id"] not in items:
+                        items[it["id"]] = it
+            r("HSET", cur_key, aid, json.dumps(list(items.values()), ensure_ascii=False))
+            for gid, item in items.items():
+                new_members = []
+                for mem in item.get("members", []):
+                    if r("SADD", K(uid, f"seen:{aid}"), f"{gid}|{normalize_nickname(mem['nickname'])}") == 1:
+                        new_members.append(mem)
+                if new_members:
+                    new_matches += 1
+                    notify_alliance(uid, display, item, new_members)
 
     r("SET", "cow:fails", "0")
     r("SET", "cow:last_ok", str(time.time()))
     r("SET", "cow:stats", json.dumps({"listed": len(games), "total": len(all_games), "read": read, "errors": len(failed)}))
-    log.info("Scan ok: listed=%s read=%s errors=%s new=%s", len(games), read, len(failed), new_matches)
+    log.info("Scan ok: users=%s listed=%s read=%s errors=%s new=%s",
+             len(targets), len(games), read, len(failed), new_matches)
 
 
 def run_scan():
@@ -484,13 +566,16 @@ def run_scan():
 
 def scan_loop():
     while True:
-        forced = False
         try:
             last = float(r("GET", "cow:last_scan") or 0)
-            forced = FORCE_SCAN.is_set()
-            if forced:
+            now = time.time()
+            due = now - last >= SCAN_INTERVAL
+            if FORCE_SCAN.is_set() and not due and now - last < FORCE_COOLDOWN:
+                # слишком рано для внеплановой проверки: подождём и запустим
+                time.sleep(min(FORCE_COOLDOWN - (now - last) + 1, 60))
+                continue
+            if FORCE_SCAN.is_set() or due:
                 FORCE_SCAN.clear()
-            if forced or time.time() - last >= SCAN_INTERVAL:
                 run_scan()
         except Exception:
             log.exception("scan_loop error")
@@ -574,12 +659,12 @@ def games_list_text(kind):
     return f"📋 {title}: {len(games)} игр (сначала с наибольшим числом свободных мест)\n\n" + "\n".join(lines) + extra
 
 
-def watch_enabled():
-    return r("GET", "cow:watch24") == "1"
+def watch_enabled(uid):
+    return r("SISMEMBER", "cow:watchers", str(uid)) == 1
 
 
-def watch_panel(extra=""):
-    on = watch_enabled()
+def watch_panel(uid, extra=""):
+    on = watch_enabled(uid)
     label = WATCH_LABEL
     text = (f"🔔 Новые игры {label}\n\n"
             f"Уведомления: {'ВКЛЮЧЕНЫ ✅' if on else 'выключены'}\n"
@@ -617,27 +702,27 @@ def check_new_games(silent=False):
     games = [g for g in fetch_games_live() if game_matches(g, WATCH_PATTERNS)]
     new = [g for g in games if r("SADD", "cow:seen_games", g["id"]) == 1]
     if not silent and new:
-        owner = get_owner()
-        if owner:
-            notify_new_games(owner, new)
+        for uid in r("SMEMBERS", "cow:watchers") or []:
+            if is_authorized(uid):
+                notify_new_games(uid, new)
     return len(games)
 
 
 def watch_loop():
     while True:
         try:
-            if watch_enabled():
+            if r("SCARD", "cow:watchers"):
                 last = float(r("GET", "cow:last_watch") or 0)
                 if time.time() - last >= WATCH_INTERVAL:
                     r("SET", "cow:last_watch", str(time.time()))
                     check_new_games()
         except Exception:
             log.exception("watch_loop error")
-        time.sleep(30)
+        time.sleep(60)
 
 
-def maps_text(nid, display):
-    items = json.loads(r("HGET", "cow:cur", nid) or "[]")
+def maps_text(uid, nid, display):
+    items = json.loads(r("HGET", K(uid, "cur"), nid) or "[]")
     last_ok = r("GET", "cow:last_ok")
     head = f"🗺 Карты игрока {display}\nПроверено: {ago(last_ok)}\n\n"
     if not last_ok:
@@ -654,8 +739,8 @@ def maps_text(nid, display):
     return head + "\n\n".join(lines) + "\n\nДанные сайта могут отставать от игры."
 
 
-def alliance_maps_text(aid, display):
-    items = json.loads(r("HGET", "cow:cur", aid) or "[]")
+def alliance_maps_text(uid, aid, display):
+    items = json.loads(r("HGET", K(uid, "cur"), aid) or "[]")
     last_ok = r("GET", "cow:last_ok")
     head = f"🛡 Карты альянса {display}\nПроверено: {ago(last_ok)}\n\n"
     if not last_ok:
@@ -679,22 +764,24 @@ def alliance_maps_text(aid, display):
     return head + "\n\n".join(lines) + "\n\nДанные сайта могут отставать от игры."
 
 
-def status_text():
+def status_text(uid):
     stats = json.loads(r("GET", "cow:stats") or "{}")
-    nicks = hgetall("cow:nicks")
-    allis = hgetall("cow:allis")
+    nicks = hgetall(K(uid, "nicks"))
+    allis = hgetall(K(uid, "allis"))
     last_ok = r("GET", "cow:last_ok")
     error = r("GET", "cow:last_error")
     text = (
         "ℹ️ Статус трекера\n\n"
-        f"Отслеживаемых ников: {len(nicks)}, альянсов: {len(allis)}\n"
+        f"Ваших ников: {len(nicks)}, альянсов: {len(allis)}\n"
         f"Последняя успешная проверка: {ago(last_ok)}\n"
         f"Фильтр карт: {' | '.join(SCENARIO_FILTERS) if SCENARIO_FILTERS else 'все карты'}\n"
         f"Игр в списке сайта: {stats.get('total', '—')}, проверяется: {stats.get('listed', '—')}\n"
         f"Прочитано: {stats.get('read', '—')}, ошибок: {stats.get('errors', '—')}\n"
         f"Интервал проверки: {SCAN_INTERVAL // 60} мин\n"
-        f"Уведомления о новых играх {WATCH_LABEL}: {'вкл' if watch_enabled() else 'выкл'}"
+        f"Уведомления о новых играх {WATCH_LABEL}: {'вкл' if watch_enabled(uid) else 'выкл'}"
     )
+    if is_owner(uid):
+        text += f"\nЛюдей с доступом (кроме вас): {len(hgetall('cow:users'))}"
     if SCAN_LOCK.locked():
         text += "\n⏳ Сейчас идёт проверка"
     if error and int(r("GET", "cow:fails") or 0) > 0:
@@ -705,13 +792,13 @@ def status_text():
 def add_targets(chat_id, raw_text, kind):
     """kind: 'nick' or 'ally'"""
     is_ally = kind == "ally"
-    hash_key = "cow:allis" if is_ally else "cow:nicks"
+    hash_key = K(chat_id, "allis" if is_ally else "nicks")
     make_id = alliance_id if is_ally else nick_id
     names = [" ".join(line.split()) for line in raw_text.splitlines()]
     names = [n for n in names if n][:20]
-    r("DEL", "cow:pending")
+    r("DEL", K(chat_id, "pending"))
     if not names:
-        send(chat_id, "Пусто. Нажмите кнопку добавления и отправьте название ещё раз.", MENU)
+        send(chat_id, "Пусто. Нажмите кнопку добавления и отправьте название ещё раз.", menu(chat_id))
         return
     added, existed, rejected = [], [], []
     for name in names:
@@ -734,7 +821,52 @@ def add_targets(chat_id, raw_text, kind):
         parts.append("Уже отслеживается: " + ", ".join(existed))
     if rejected:
         parts.append("Не подходит (слишком длинное или пустое значение): " + ", ".join(rejected))
-    send(chat_id, "\n\n".join(parts), MENU)
+    send(chat_id, "\n\n".join(parts), menu(chat_id))
+
+
+def access_panel():
+    users = hgetall("cow:users")
+    if users:
+        listing = "\n".join(f"• {label}" for label in sorted(users.values(), key=str.casefold))
+        text = f"👥 Доступ к боту\n\nСейчас доступ есть у:\n{listing}\n\nУ каждого свои ники, альянсы и уведомления."
+    else:
+        text = ("👥 Доступ к боту\n\nПока доступ есть только у вас. "
+                "Нажмите «Пригласить», чтобы получить ссылку для человека.")
+    rows = [[{"text": "➕ Пригласить человека", "callback_data": "inv:new"}]]
+    for uid, label in sorted(users.items(), key=lambda kv: kv[1].casefold()):
+        rows.append([{"text": f"❌ Убрать: {label}"[:60], "callback_data": f"ru:{uid}"}])
+    return text, {"inline_keyboard": rows}
+
+
+def redeem_invite(chat_id, user, code):
+    """Return True if the message was handled as an invitation."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", code):
+        return False
+    if r("GETDEL", f"cow:invite:{code}") is None:
+        send(chat_id, "Приглашение недействительно или уже использовано. Попросите владельца прислать новую ссылку.")
+        return True
+    label = user_label(user)[:80]
+    r("HSET", "cow:users", str(chat_id), label)
+    send(chat_id,
+         "✅ Доступ открыт!\n\n"
+         "Здесь можно следить за игроками по нику и за альянсами и получать уведомления, когда они "
+         "появляются в новых картах. Список у вас свой, чужие ники вы не увидите.\n\n"
+         "Нажмите «➕ Добавить ник» или «🛡 Добавить альянс».",
+         menu(chat_id))
+    owner = get_owner()
+    if owner:
+        send(owner, f"✅ {label} получил(а) доступ к боту.")
+    return True
+
+
+WELCOME = (
+    "⚔️ Call of War Tracker\n\n"
+    "Я слежу за игроками (по нику) и за альянсами и присылаю уведомление, когда они появляются "
+    "в новой карте. Кнопка «📊 Игры сейчас» показывает, сколько игр x4 и x24 в списке, а «🔔 Новые игры x24» "
+    "включает уведомления о появлении новых игр.\n\n"
+    "Пользуйтесь кнопками внизу. Чтобы добавить ник или альянс, нажмите нужную кнопку и отправьте "
+    "название (несколько: каждое с новой строки). Альянс пишите так же, как в колонке Alliance на сайте."
+)
 
 
 def handle_message(msg):
@@ -747,126 +879,131 @@ def handle_message(msg):
         return
     text = LEGACY_BUTTONS.get(text, text)
 
-    owner = get_owner()
     command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
-    if owner is None:
+    if get_owner() is None:
         if command == "/start":
             r("SET", "cow:owner", str(chat_id), "NX")
-            owner = get_owner()
+            if get_owner() is None:
+                return
         else:
             send(chat_id, "Отправьте /start, чтобы начать.")
             return
-    if str(owner) != str(chat_id):
-        send(chat_id, "Это личный бот. Доступ закрыт.")
+    if not is_authorized(chat_id):
+        parts = text.split()
+        if command == "/start" and len(parts) > 1 and redeem_invite(chat_id, msg.get("from") or {}, parts[1]):
+            return
+        send(chat_id, "Это личный бот. Доступ закрыт.\n"
+                      "Если он вам нужен, попросите владельца прислать ссылку-приглашение.")
         return
 
+    pend_key = K(chat_id, "pending")
     if command in ("/start", "/menu", "/help"):
-        r("DEL", "cow:pending")
-        send(chat_id,
-             "⚔️ Call of War Tracker\n\n"
-             "Я слежу за игроками (по нику) и за альянсами и присылаю уведомление, когда они появляются "
-             "в новой карте. Кнопка «📊 Игры сейчас» показывает, сколько игр x4 и x24 в списке, а «🔔 Новые игры x24» "
-             "включает уведомления о появлении новых игр.\n\n"
-             "Пользуйтесь кнопками внизу. Чтобы добавить ник или альянс, нажмите нужную кнопку и отправьте "
-             "название (несколько: каждое с новой строки). Альянс пишите так же, как в колонке Alliance на сайте.",
-             MENU)
+        r("DEL", pend_key)
+        send(chat_id, WELCOME, menu(chat_id))
+        return
+
+    if text == BTN_ACCESS and is_owner(chat_id):
+        r("DEL", pend_key)
+        body_text, markup = access_panel()
+        send(chat_id, body_text, markup)
         return
 
     if text == BTN_ADD:
-        r("SET", "cow:pending", "add", "EX", "900")
+        r("SET", pend_key, "add", "EX", "900")
         send(chat_id, "Отправьте ник игрока одним сообщением (точно как в игре).\n"
                       "Несколько ников: каждый с новой строки.")
         return
 
     if text == BTN_ADD_ALLY:
-        r("SET", "cow:pending", "add_ally", "EX", "900")
+        r("SET", pend_key, "add_ally", "EX", "900")
         send(chat_id, "Отправьте название альянса одним сообщением, точно как оно написано "
                       "в колонке Alliance на странице игры на kr-cowstats.com.\n"
                       "Несколько альянсов: каждый с новой строки.")
         return
 
     if text == BTN_DEL:
-        r("DEL", "cow:pending")
-        nicks = hgetall("cow:nicks")
+        r("DEL", pend_key)
+        nicks = hgetall(K(chat_id, "nicks"))
         if not nicks:
-            send(chat_id, "Ников в списке нет.", MENU)
+            send(chat_id, "Ников в списке нет.", menu(chat_id))
         else:
             send(chat_id, "Какой ник удалить?", target_buttons(nicks=nicks, prefix_nick="del", icon_nick="❌"))
         return
 
     if text == BTN_DEL_ALLY:
-        r("DEL", "cow:pending")
-        allis = hgetall("cow:allis")
+        r("DEL", pend_key)
+        allis = hgetall(K(chat_id, "allis"))
         if not allis:
-            send(chat_id, "Альянсов в списке нет.", MENU)
+            send(chat_id, "Альянсов в списке нет.", menu(chat_id))
         else:
             send(chat_id, "Какой альянс удалить?", target_buttons(allis=allis, prefix_ally="dela", icon_ally="❌"))
         return
 
     if text == BTN_LIST:
-        r("DEL", "cow:pending")
-        nicks = hgetall("cow:nicks")
-        allis = hgetall("cow:allis")
+        r("DEL", pend_key)
+        nicks = hgetall(K(chat_id, "nicks"))
+        allis = hgetall(K(chat_id, "allis"))
         if not nicks and not allis:
-            send(chat_id, "Список пуст. Добавьте ник или альянс кнопками внизу.", MENU)
+            send(chat_id, "Список пуст. Добавьте ник или альянс кнопками внизу.", menu(chat_id))
         else:
             parts = []
             if nicks:
                 parts.append("👤 Игроки:\n" + "\n".join(f"• {n}" for n in sorted(nicks.values(), key=str.casefold)))
             if allis:
                 parts.append("🛡 Альянсы:\n" + "\n".join(f"• {n}" for n in sorted(allis.values(), key=str.casefold)))
-            send(chat_id, "📋 Что отслеживается\n\n" + "\n\n".join(parts), MENU)
+            send(chat_id, "📋 Что отслеживается\n\n" + "\n\n".join(parts), menu(chat_id))
         return
 
     if text == BTN_MAPS:
-        r("DEL", "cow:pending")
-        nicks = hgetall("cow:nicks")
-        allis = hgetall("cow:allis")
+        r("DEL", pend_key)
+        nicks = hgetall(K(chat_id, "nicks"))
+        allis = hgetall(K(chat_id, "allis"))
         if not nicks and not allis:
-            send(chat_id, "Список пуст. Добавьте ник или альянс кнопками внизу.", MENU)
+            send(chat_id, "Список пуст. Добавьте ник или альянс кнопками внизу.", menu(chat_id))
         elif len(nicks) + len(allis) == 1:
             if nicks:
                 nid, display = next(iter(nicks.items()))
-                send(chat_id, maps_text(nid, display), MENU)
+                send(chat_id, maps_text(chat_id, nid, display), menu(chat_id))
             else:
                 aid, display = next(iter(allis.items()))
-                send(chat_id, alliance_maps_text(aid, display), MENU)
+                send(chat_id, alliance_maps_text(chat_id, aid, display), menu(chat_id))
         else:
             send(chat_id, "Чьи карты показать?", target_buttons(nicks=nicks, allis=allis))
         return
 
     if text == BTN_GAMES:
-        r("DEL", "cow:pending")
+        r("DEL", pend_key)
         body_text, markup = games_now_text()
         send(chat_id, body_text, markup)
         return
 
     if text == BTN_WATCH:
-        r("DEL", "cow:pending")
-        body_text, markup = watch_panel()
+        r("DEL", pend_key)
+        body_text, markup = watch_panel(chat_id)
         send(chat_id, body_text, markup)
         return
 
     if text == BTN_SCAN:
-        r("DEL", "cow:pending")
+        r("DEL", pend_key)
         if SCAN_LOCK.locked():
-            send(chat_id, "⏳ Проверка уже идёт, результаты придут уведомлениями.", MENU)
+            send(chat_id, "⏳ Проверка уже идёт, результаты придут уведомлениями.", menu(chat_id))
         else:
             FORCE_SCAN.set()
-            send(chat_id, "🔄 Проверка запущена (2–3 минуты). Новые находки придут уведомлениями, "
-                          "а список карт можно посмотреть кнопкой «🗺 Карты игрока».", MENU)
+            send(chat_id, "🔄 Проверка запущена (она начнётся в течение пары минут, не чаще одного раза в "
+                          f"{FORCE_COOLDOWN // 60 or 1} мин). Новые находки придут уведомлениями, "
+                          "а список карт можно посмотреть кнопкой «🗺 Карты».", menu(chat_id))
         return
 
     if text == BTN_STATUS:
-        r("DEL", "cow:pending")
-        send(chat_id, status_text(), MENU)
+        r("DEL", pend_key)
+        send(chat_id, status_text(chat_id), menu(chat_id))
         return
 
     if command:
-        send(chat_id, "Пользуйтесь кнопками внизу или отправьте /menu.", MENU)
+        send(chat_id, "Пользуйтесь кнопками внизу или отправьте /menu.", menu(chat_id))
         return
 
-    pending = r("GET", "cow:pending")
+    pending = r("GET", pend_key)
     if pending == "add":
         add_targets(chat_id, text, "nick")
         return
@@ -874,27 +1011,56 @@ def handle_message(msg):
         add_targets(chat_id, text, "ally")
         return
 
-    send(chat_id, "Не понял. Чтобы добавить ник или альянс, нажмите кнопку внизу.", MENU)
+    send(chat_id, "Не понял. Чтобы добавить ник или альянс, нажмите кнопку внизу.", menu(chat_id))
 
 
 def handle_callback(cb):
     message = cb.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id")
     tg("answerCallbackQuery", callback_query_id=cb.get("id"))
-    if chat_id is None or str(get_owner()) != str(chat_id):
+    if chat_id is None or not is_authorized(chat_id):
         return
     kind, _, tid = (cb.get("data") or "").partition(":")
     message_id = message.get("message_id")
 
+    if kind in ("inv", "ru"):
+        if not is_owner(chat_id):
+            return
+        if kind == "inv":
+            if len(hgetall("cow:users")) >= MAX_USERS:
+                send(chat_id, f"Достигнут лимит: {MAX_USERS} человек. Уберите кого-нибудь или увеличьте "
+                              "MAX_USERS в настройках Render.", menu(chat_id))
+                return
+            username = bot_username()
+            if not username:
+                send(chat_id, "Не удалось получить имя бота у Telegram. Попробуйте ещё раз через минуту.", menu(chat_id))
+                return
+            code = secrets.token_urlsafe(9)
+            r("SET", f"cow:invite:{code}", "1", "EX", "86400")
+            send(chat_id, "🔗 Ссылка-приглашение (действует 24 часа и срабатывает один раз):\n\n"
+                          f"https://t.me/{username}?start={code}\n\n"
+                          "Перешлите её человеку. Когда он откроет ссылку и нажмёт Start, у него появится доступ, "
+                          "а мне придёт сообщение. Для следующего человека создайте новую ссылку.", menu(chat_id))
+        else:
+            label = hgetall("cow:users").get(tid)
+            if label is None:
+                text = "Этот человек уже убран."
+            else:
+                remove_user(tid)
+                send(tid, "Ваш доступ к боту закрыт владельцем.")
+                text = f"🗑 Доступ закрыт: {label}"
+            tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text)
+        return
+
     if kind in ("del", "dela"):
-        hash_key = "cow:allis" if kind == "dela" else "cow:nicks"
+        hash_key = K(chat_id, "allis" if kind == "dela" else "nicks")
         display = hgetall(hash_key).get(tid)
         if display is None:
             text = "Уже удалено."
         else:
             r("HDEL", hash_key, tid)
-            r("HDEL", "cow:cur", tid)
-            r("DEL", f"cow:seen:{tid}")
+            r("HDEL", K(chat_id, "cur"), tid)
+            r("DEL", K(chat_id, f"seen:{tid}"))
             text = f"🗑 Удалено: {display}"
         tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text)
     elif kind == "w":
@@ -905,23 +1071,23 @@ def handle_callback(cb):
                 extra = f"\n\nСейчас в списке таких игр: {n}. О них уведомлять не буду, только о новых."
             except Exception as exc:
                 extra = f"\n\n⚠️ Не удалось прочитать список игр сейчас ({str(exc)[:100]}), попробую позже."
-            r("SET", "cow:watch24", "1")
+            r("SADD", "cow:watchers", str(chat_id))
             r("SET", "cow:last_watch", str(time.time()))
         elif tid == "off":
-            r("SET", "cow:watch24", "0")
-        text, markup = watch_panel(extra)
+            r("SREM", "cow:watchers", str(chat_id))
+        text, markup = watch_panel(chat_id, extra)
         tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
     elif kind == "g":
-        send(chat_id, games_list_text("x4" if tid == "x4" else "watch"), MENU)
+        send(chat_id, games_list_text("x4" if tid == "x4" else "watch"), menu(chat_id))
     elif kind in ("maps", "mapsa"):
-        hash_key = "cow:allis" if kind == "mapsa" else "cow:nicks"
+        hash_key = K(chat_id, "allis" if kind == "mapsa" else "nicks")
         display = hgetall(hash_key).get(tid)
         if display is None:
-            send(chat_id, "Уже удалено.", MENU)
+            send(chat_id, "Уже удалено.", menu(chat_id))
         elif kind == "mapsa":
-            send(chat_id, alliance_maps_text(tid, display), MENU)
+            send(chat_id, alliance_maps_text(chat_id, tid, display), menu(chat_id))
         else:
-            send(chat_id, maps_text(tid, display), MENU)
+            send(chat_id, maps_text(chat_id, tid, display), menu(chat_id))
 
 
 def handle_update(update):
@@ -1011,6 +1177,12 @@ def main():
                               ("UPSTASH_REDIS_REST_TOKEN", REDIS_TOKEN)) if not v]
     if missing:
         raise RuntimeError("Не заданы переменные окружения: " + ", ".join(missing))
+    try:  # старый флаг уведомлений x24 (до появления нескольких пользователей) -> новый набор
+        if r("GET", "cow:watch24") == "1" and get_owner():
+            r("SADD", "cow:watchers", str(get_owner()))
+        r("DEL", "cow:watch24")
+    except Exception:
+        log.exception("migration")
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=watch_loop, daemon=True).start()
     if PUBLIC_URL:
