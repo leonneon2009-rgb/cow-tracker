@@ -59,6 +59,17 @@ for _part in os.getenv("CAPACITY_RULES", "[x24]=22").split("|"):
 FORCE_COOLDOWN = int(os.getenv("FORCE_COOLDOWN_SECONDS", "120"))   # min pause between manual scans
 MAX_USERS = int(os.getenv("MAX_USERS", "20"))                       # invited people, besides the owner
 
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+CALC_COOLDOWN = int(os.getenv("CALC_COOLDOWN_SECONDS", "30"))      # pause between calculations in one chat
+CALC_DAILY_LIMIT = int(os.getenv("CALC_DAILY_LIMIT", "40"))        # calculations per chat per day (free Gemini limits)
+DEFAULT_SPEED = int(os.getenv("DEFAULT_GAME_SPEED", "4"))
+
+try:
+    import calc
+except Exception:          # the bot still works without the calculator file
+    calc = None
+
 WEBHOOK_PATH = "/tg"
 SECRET = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:40]
 
@@ -277,6 +288,7 @@ BTN_MAPS = "🗺 Карты"
 BTN_SCAN = "🔄 Проверить сейчас"
 BTN_STATUS = "ℹ️ Статус"
 BTN_ACCESS = "👥 Доступ"
+BTN_CALC = "⚔️ Калькулятор боя"
 
 # старые названия кнопок (чтобы прежняя клавиатура продолжала работать)
 LEGACY_BUTTONS = {"📋 Мои ники": BTN_LIST, "🗺 Карты игрока": BTN_MAPS}
@@ -287,6 +299,7 @@ MENU = {
         [{"text": BTN_ADD_ALLY}, {"text": BTN_DEL_ALLY}],
         [{"text": BTN_GAMES}, {"text": BTN_WATCH}],
         [{"text": BTN_LIST}, {"text": BTN_MAPS}],
+        [{"text": BTN_CALC}],
         [{"text": BTN_SCAN}, {"text": BTN_STATUS}],
     ],
     "resize_keyboard": True,
@@ -889,18 +902,257 @@ WELCOME = (
     "Я слежу за игроками (по нику) и за альянсами и присылаю уведомление, когда они появляются "
     "в новой карте. Кнопка «📊 Игры сейчас» показывает, сколько игр x4 и x24 в списке, а «🔔 Новые игры x24» "
     "включает уведомления о появлении новых игр.\n\n"
+    "Кнопка «⚔️ Калькулятор боя» считает исход боя по скриншотам двух стеков.\n\n"
     "Пользуйтесь кнопками внизу. Чтобы добавить ник или альянс, нажмите нужную кнопку и отправьте "
     "название (несколько: каждое с новой строки). Альянс пишите так же, как в колонке Alliance на сайте."
 )
 
 
+# ---------------- BATTLE CALCULATOR (screenshots -> Gemini -> simulation) ----------------
+
+CALC_HELP = (
+    "Условия (необязательно) пишите в сообщении «готово …», например: готово x4 родина d+10\n"
+    "• x4 / x24 / x1: скорость игры (по умолчанию x4)\n"
+    "• родина: защитник у себя дома (+15% силы и −15% входящего урона), родина_а: то же для нападающего\n"
+    "• a+10 / d-20: доп. изменение силы нападающего / защитника, %\n"
+    "• ap15 / dp15: доп. защита от урона нападающего / защитника, %\n"
+    "Бонусы, которые видны на скриншотах («Combat influences»), уже учтены в цифрах."
+)
+
+
+def calc_key(chat_id, user_id):
+    return f"cow:calc:{chat_id}:{user_id}"
+
+
+def calc_get(chat_id, user_id):
+    raw = r("GET", calc_key(chat_id, user_id))
+    return json.loads(raw) if raw else None
+
+
+def calc_put(chat_id, user_id, state):
+    r("SET", calc_key(chat_id, user_id), json.dumps(state), "EX", "900")
+
+
+def calc_buttons():
+    return {"inline_keyboard": [[
+        {"text": "✅ Готово", "callback_data": "calc:done"},
+        {"text": "✖ Отмена", "callback_data": "calc:cancel"},
+    ]]}
+
+
+def calc_prompt(step):
+    if step == "A":
+        return ("⚔️ Калькулятор боя, шаг 1/2\n\n"
+                "Пришлите скриншоты НАПАДАЮЩЕГО стека:\n"
+                "• панель армии (с юнитами и HP)\n"
+                "• окно «Army Details»: таблица «Damage against type» (Attack / Defense) и раздел Units\n"
+                "Можно несколько фото, лучше файлом (без сжатия). Затем нажмите «✅ Готово».")
+    return ("⚔️ Калькулятор боя, шаг 2/2\n\n"
+            "Теперь скриншоты ЗАЩИЩАЮЩЕГОСЯ стека (те же два окна). Затем «✅ Готово».\n\n" + CALC_HELP)
+
+
+def calc_available(chat_id):
+    if calc is None:
+        send(chat_id, "Файл calc.py не найден рядом с main.py. Загрузите его в репозиторий на GitHub.")
+        return False
+    if not GEMINI_API_KEY:
+        send(chat_id, "Для чтения скриншотов нужен ключ Gemini: добавьте GEMINI_API_KEY в Render → Environment.")
+        return False
+    return True
+
+
+def calc_start(chat_id, user_id, rest=""):
+    if not calc_available(chat_id):
+        return
+    calc_put(chat_id, user_id, {"step": "A", "A": [], "B": [], "opts": rest or ""})
+    send(chat_id, calc_prompt("A"), calc_buttons())
+
+
+def calc_on_photo(chat_id, user_id, msg, private):
+    state = calc_get(chat_id, user_id)
+    if state is None:
+        if private:
+            send(chat_id, "Чтобы посчитать бой, нажмите «⚔️ Калькулятор боя».", menu(chat_id))
+        return
+    photos, doc = msg.get("photo"), msg.get("document") or {}
+    if photos:
+        item = {"id": photos[-1]["file_id"], "mime": "image/jpeg"}
+    elif str(doc.get("mime_type", "")).startswith("image/"):
+        item = {"id": doc["file_id"], "mime": doc["mime_type"]}
+    else:
+        return
+    step = state["step"]
+    if len(state[step]) >= 5:
+        send(chat_id, "Достаточно: на один стек принимаю до 5 изображений. Нажмите «✅ Готово».", calc_buttons())
+        return
+    state[step].append(item)
+    caption = (msg.get("caption") or "").strip()
+    if caption:
+        state["opts"] = (state.get("opts", "") + " " + caption).strip()
+    calc_put(chat_id, user_id, state)
+    send(chat_id, f"📷 Принято: {len(state[step])} (шаг {'1' if step == 'A' else '2'}/2). "
+                  "Ещё фото или «✅ Готово».", calc_buttons())
+
+
+def tg_download(file_id):
+    info = tg("getFile", file_id=file_id)
+    if not info or not info.get("file_path"):
+        raise RuntimeError("Telegram не отдал файл")
+    resp = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{info['file_path']}", timeout=60)
+    resp.raise_for_status()
+    return resp.content
+
+
+def calc_done(chat_id, user_id, extra=""):
+    state = calc_get(chat_id, user_id)
+    if state is None:
+        send(chat_id, "Нет начатого расчёта. Нажмите «⚔️ Калькулятор боя» или отправьте /calc.")
+        return
+    if extra:
+        state["opts"] = (state.get("opts", "") + " " + extra).strip()
+    step = state["step"]
+    if not state[step]:
+        send(chat_id, "Пока нет ни одного скриншота этого стека. Пришлите фото и нажмите «✅ Готово».",
+             calc_buttons())
+        return
+    if step == "A":
+        state["step"] = "B"
+        calc_put(chat_id, user_id, state)
+        send(chat_id, calc_prompt("B"), calc_buttons())
+        return
+    calc_run(chat_id, user_id, state)
+
+
+def calc_run(chat_id, user_id, state):
+    if r("SET", f"cow:calc_cd:{chat_id}", "1", "NX", "EX", str(CALC_COOLDOWN)) != "OK":
+        send(chat_id, f"Подождите около {CALC_COOLDOWN} секунд между расчётами и нажмите «✅ Готово» ещё раз.",
+             calc_buttons())
+        return
+    day_key = f"cow:calc_day:{chat_id}:{time.strftime('%Y%m%d', time.gmtime())}"
+    used = int(r("INCR", day_key) or 0)
+    if used == 1:
+        r("EXPIRE", day_key, "90000")
+    if used > CALC_DAILY_LIMIT:
+        send(chat_id, f"На сегодня лимит расчётов в этом чате исчерпан ({CALC_DAILY_LIMIT}). Он нужен, чтобы не "
+                      "упереться в бесплатный лимит Gemini. Попробуйте завтра.")
+        r("DEL", calc_key(chat_id, user_id))
+        return
+    send(chat_id, "⏳ Читаю скриншоты и считаю бой (до минуты)…")
+    sides = {}
+    try:
+        for label, title in (("A", "нападающего"), ("B", "защищающегося")):
+            images = [(tg_download(item["id"]), item["mime"]) for item in state[label]]
+            try:
+                raw = calc.extract_side(images, GEMINI_API_KEY, GEMINI_MODEL)
+                sides[label] = calc.normalize_side(raw)
+            except calc.CalcError as exc:
+                send(chat_id, f"⚠️ По скриншотам {title} не хватает данных: {exc}.\n"
+                              "Нажмите «✅ Готово» после добавления нужных скриншотов или начните заново: /calc.",
+                     calc_buttons())
+                state["step"] = label
+                calc_put(chat_id, user_id, state)
+                return
+        opts = calc.parse_options(state.get("opts", ""))
+        calc.apply_options(sides["A"], sides["B"], opts)
+        result = calc.simulate(sides["A"], sides["B"])
+        speed = opts["speed"] or DEFAULT_SPEED
+        send(chat_id, calc.format_result(sides["A"], sides["B"], result, speed))
+        r("DEL", calc_key(chat_id, user_id))
+    except calc.CalcError as exc:
+        send(chat_id, f"⚠️ {exc}")
+    except Exception:
+        log.exception("calc failed")
+        send(chat_id, "⚠️ Не получилось посчитать бой (ошибка бота). Попробуйте ещё раз: /calc.")
+
+
+def handle_calc_callback(cb, action):
+    message = cb.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    user_id = (cb.get("from") or {}).get("id")
+    if chat_id is None or user_id is None:
+        return
+    group = chat.get("type") in ("group", "supergroup")
+    if not (group_allowed(chat_id) if group else is_authorized(chat_id)):
+        return
+    if action == "done":
+        calc_done(chat_id, user_id)
+    elif action == "cancel":
+        r("DEL", calc_key(chat_id, user_id))
+        tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"), text="✖ Расчёт отменён.")
+
+
+# ---------------- GROUPS ----------------
+
+def group_allowed(chat_id):
+    return r("SISMEMBER", "cow:groups", str(chat_id)) == 1
+
+
+def handle_group_message(msg):
+    chat = msg["chat"]
+    chat_id = chat["id"]
+    user = msg.get("from") or {}
+    uid = user.get("id")
+    me = (bot_username() or "").lower()
+
+    for member in msg.get("new_chat_members") or []:
+        if member.get("is_bot") and (member.get("username") or "").lower() == me:
+            if uid is not None and is_owner(uid):
+                r("SADD", "cow:groups", str(chat_id))
+                send(chat_id, "✅ Группа подключена. Калькулятор боя: /calc\n"
+                              "Если бот не видит ваши фото, отправляйте их ответом (Reply) на его сообщение "
+                              "или отключите режим приватности бота в BotFather (/setprivacy → Disable).")
+            else:
+                send(chat_id, "Привет! Чтобы я работал в этой группе, владелец бота должен отправить здесь /allow.")
+            return
+
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    command, rest = "", ""
+    if text.startswith("/"):
+        head, _, rest = text.partition(" ")
+        name, _, target = head[1:].partition("@")
+        if target and target.lower() != me:
+            return                       # the command is addressed to another bot
+        command = name.lower()
+
+    if command in ("allow", "deny"):
+        if uid is None or not is_owner(uid):
+            send(chat_id, "Это может сделать только владелец бота.")
+            return
+        if command == "allow":
+            r("SADD", "cow:groups", str(chat_id))
+            send(chat_id, "✅ Группа подключена. Калькулятор боя: /calc")
+        else:
+            r("SREM", "cow:groups", str(chat_id))
+            send(chat_id, "Группа отключена.")
+        return
+
+    if not group_allowed(chat_id):
+        if command in ("calc", "start", "menu"):
+            send(chat_id, "Эта группа не подключена. Владелец бота: отправьте здесь /allow.")
+        return
+    if uid is None:
+        return
+
+    if command == "calc":
+        calc_start(chat_id, uid, rest)
+    elif msg.get("photo") or str((msg.get("document") or {}).get("mime_type", "")).startswith("image/"):
+        calc_on_photo(chat_id, uid, msg, private=False)
+    elif text.lower().startswith("готово") and calc_get(chat_id, uid):
+        calc_done(chat_id, uid, text[len("готово"):].strip())
+
+
 def handle_message(msg):
     chat = msg.get("chat", {})
+    if chat.get("type") in ("group", "supergroup"):
+        handle_group_message(msg)
+        return
     if chat.get("type") != "private":
         return
     chat_id = chat["id"]
-    text = (msg.get("text") or "").strip()
-    if not text:
+    has_image = bool(msg.get("photo")) or str((msg.get("document") or {}).get("mime_type", "")).startswith("image/")
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    if not text and not has_image:
         return
     text = LEGACY_BUTTONS.get(text, text)
 
@@ -919,6 +1171,16 @@ def handle_message(msg):
             return
         send(chat_id, "Это личный бот. Доступ закрыт.\n"
                       "Если он вам нужен, попросите владельца прислать ссылку-приглашение.")
+        return
+
+    if has_image:
+        calc_on_photo(chat_id, chat_id, msg, private=True)
+        return
+    if command == "/calc" or text == BTN_CALC:
+        calc_start(chat_id, chat_id, text.partition(" ")[2] if command == "/calc" else "")
+        return
+    if text.lower().startswith("готово") and calc_get(chat_id, chat_id):
+        calc_done(chat_id, chat_id, text[len("готово"):].strip())
         return
 
     pend_key = K(chat_id, "pending")
@@ -1043,6 +1305,10 @@ def handle_callback(cb):
     message = cb.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id")
     tg("answerCallbackQuery", callback_query_id=cb.get("id"))
+    data = cb.get("data") or ""
+    if data.startswith("calc:"):
+        handle_calc_callback(cb, data[5:])
+        return
     if chat_id is None or not is_authorized(chat_id):
         return
     kind, _, tid = (cb.get("data") or "").partition(":")
