@@ -49,6 +49,13 @@ WATCH_LABEL = " | ".join(s.strip() for s in os.getenv("WATCH_PATTERN", "[x24]").
 X4_LABEL = (" | ".join(s.strip() for s in _filter_raw.split("|") if s.strip())
             if SCENARIO_FILTERS else "World at War [x4]")
 
+GAME_CAPACITY = int(os.getenv("GAME_CAPACITY", "100"))             # default players per game, for the "N/100" display
+# Different player limits per map: "pattern=number | pattern=number" (matched against the scenario name)
+CAPACITY_RULES = []
+for _part in os.getenv("CAPACITY_RULES", "[x24]=22").split("|"):
+    _pat, _, _num = _part.rpartition("=")
+    if _pat.strip() and _num.strip().isdigit():
+        CAPACITY_RULES.append((_pat.strip().casefold(), int(_num)))
 FORCE_COOLDOWN = int(os.getenv("FORCE_COOLDOWN_SECONDS", "120"))   # min pause between manual scans
 MAX_USERS = int(os.getenv("MAX_USERS", "20"))                       # invited people, besides the owner
 
@@ -605,18 +612,38 @@ def fetch_games_live():
     return games
 
 
+def capacity_for(g):
+    """Player limit of a game: from CAPACITY_RULES by map name, otherwise GAME_CAPACITY."""
+    scenario = g["scenario"].casefold()
+    for pattern, cap in CAPACITY_RULES:
+        if pattern in scenario:
+            return cap
+    return GAME_CAPACITY
+
+
+def players_text(g):
+    """'N/100': players in the game = capacity - open slots."""
+    slots = g.get("slots")
+    cap = capacity_for(g)
+    if slots is None:
+        return f"?/{cap}"
+    cap = max(cap, slots)
+    return f"{cap - slots}/{cap}"
+
+
 def section_text(title, games):
     if not games:
         return f"{title}: сейчас игр нет."
     open_games = [g for g in games if (g.get("slots") or 0) > 0]
-    free = sum(g.get("slots") or 0 for g in games)
+    caps = [max(capacity_for(g), g.get("slots") or 0) for g in games]
+    players = sum(c - (g.get("slots") or 0) for c, g in zip(caps, games))
     counts = {}
     for g in games:
         code = server_code(g["server"])
         counts[code] = counts.get(code, 0) + 1
     servers = ", ".join(f"{c} {n}" for c, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
     return (f"{title}: {len(games)} игр\n"
-            f"   со свободными местами: {len(open_games)} (мест всего: {free})\n"
+            f"   игроков всего: {players} из {sum(caps)}, игр со свободными местами: {len(open_games)}\n"
             f"   серверы: {servers}")
 
 
@@ -653,10 +680,9 @@ def games_list_text(kind):
     lines = []
     for g in games[:30]:
         day = f"день {g['day']}" if g.get("day") is not None else "день ?"
-        free = g["slots"] if g.get("slots") is not None else "?"
-        lines.append(f"{g['id']} · {server_code(g['server'])} · {day} · свободно {free}")
+        lines.append(f"{g['id']} · {server_code(g['server'])} · {day} · игроков {players_text(g)}")
     extra = f"\n…и ещё {len(games) - 30}" if len(games) > 30 else ""
-    return f"📋 {title}: {len(games)} игр (сначала с наибольшим числом свободных мест)\n\n" + "\n".join(lines) + extra
+    return f"📋 {title}: {len(games)} игр (сначала с наименьшим числом игроков)\n\n" + "\n".join(lines) + extra
 
 
 def watch_enabled(uid):
@@ -680,19 +706,18 @@ def watch_panel(uid, extra=""):
 def notify_new_games(owner, games):
     if len(games) <= 5:
         for g in games:
-            free = g["slots"] if g.get("slots") is not None else "—"
             send(
                 owner,
                 "⏩ Новая игра в списке!\n\n"
                 f"🗺 Карта: {g['scenario']}\n"
                 f"🌐 Сервер: {g['server']}\n"
-                f"👥 Свободных мест: {free}\n"
+                f"👥 Игроков: {players_text(g)}\n"
                 f"🕒 Старт: {g.get('start') or '—'}\n"
                 f"🆔 Game ID: {g['id']}\n\n"
                 f"🔗 {BASE_URL}/{g['id']}",
             )
     else:
-        lines = [f"• {g['id']} · {server_code(g['server'])} · {g['scenario']} · мест {g.get('slots', '—')}"
+        lines = [f"• {g['id']} · {server_code(g['server'])} · {g['scenario']} · игроков {players_text(g)}"
                  for g in games[:25]]
         send(owner, f"⏩ Новых игр в списке: {len(games)}\n\n" + "\n".join(lines))
 
