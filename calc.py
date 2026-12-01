@@ -35,6 +35,10 @@ class CalcError(Exception):
     """Problem that can be explained to the user in plain words."""
 
 
+class GeminiError(CalcError):
+    """The Gemini service itself failed (key, model, limits, network), not the screenshots."""
+
+
 # ---------------------------------------------------------------- helpers
 
 def _num(value):
@@ -141,7 +145,7 @@ JSON schema:
 def extract_side(images, api_key: str, model: str) -> dict:
     """images: list of (bytes, mime_type). Returns the JSON object read by Gemini."""
     if not api_key:
-        raise CalcError("Не задан GEMINI_API_KEY в настройках Render.")
+        raise GeminiError("Не задан GEMINI_API_KEY в настройках Render.")
     parts = [{"text": GEMINI_PROMPT}]
     for data, mime in images:
         parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}})
@@ -157,15 +161,19 @@ def extract_side(images, api_key: str, model: str) -> dict:
             timeout=120,
         )
     except Exception as exc:
-        raise CalcError(f"Не удалось связаться с Gemini: {str(exc)[:120]}")
+        raise GeminiError(f"Не удалось связаться с Gemini: {str(exc)[:120]}")
     if resp.status_code == 429:
-        raise CalcError("Лимит бесплатного Gemini на сейчас исчерпан. Попробуйте через несколько минут.")
+        raise GeminiError("Лимит бесплатного Gemini на сейчас исчерпан. Попробуйте через несколько минут.")
     if resp.status_code != 200:
         try:
             message = resp.json()["error"]["message"]
         except Exception:
             message = resp.text
-        raise CalcError(f"Gemini вернул ошибку {resp.status_code}: {str(message)[:200]}")
+        hint = ""
+        if "model" in str(message).lower():
+            hint = ("\nЕсли ошибка про модель, укажите актуальное название в Render → Environment: "
+                    "GEMINI_MODEL (подсказка о подходящей модели есть в тексте ошибки выше).")
+        raise GeminiError(f"Gemini вернул ошибку {resp.status_code}: {str(message)[:300]}{hint}")
     try:
         text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
@@ -176,7 +184,7 @@ def extract_side(images, api_key: str, model: str) -> dict:
             raise ValueError("not an object")
         return data
     except Exception:
-        raise CalcError("Не удалось разобрать ответ Gemini. Пришлите скриншоты ещё раз (лучше как файлы, без сжатия).")
+        raise GeminiError("Не удалось разобрать ответ Gemini. Пришлите скриншоты ещё раз (лучше как файлы, без сжатия).")
 
 
 # ---------------------------------------------------------------- validation
