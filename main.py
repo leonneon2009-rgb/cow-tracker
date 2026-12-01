@@ -61,6 +61,7 @@ MAX_USERS = int(os.getenv("MAX_USERS", "20"))                       # invited pe
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+GEMINI_FALLBACKS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()]
 CALC_COOLDOWN = int(os.getenv("CALC_COOLDOWN_SECONDS", "30"))      # pause between calculations in one chat
 CALC_DAILY_LIMIT = int(os.getenv("CALC_DAILY_LIMIT", "40"))        # calculations per chat per day (free Gemini limits)
 DEFAULT_SPEED = int(os.getenv("DEFAULT_GAME_SPEED", "4"))
@@ -1043,7 +1044,7 @@ def calc_run(chat_id, user_id, state):
         for label, title in (("A", "нападающего"), ("B", "защищающегося")):
             images = [(tg_download(item["id"]), item["mime"]) for item in state[label]]
             try:
-                raw = calc.extract_side(images, GEMINI_API_KEY, GEMINI_MODEL)
+                raw = calc.extract_side(images, GEMINI_API_KEY, GEMINI_MODEL, GEMINI_FALLBACKS)
                 sides[label] = calc.normalize_side(raw)
             except calc.GeminiError as exc:
                 send(chat_id, f"⚠️ Ошибка Gemini: {exc}", calc_buttons())

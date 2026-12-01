@@ -15,6 +15,7 @@ import json
 import random
 import re
 import statistics
+import time
 
 import requests
 
@@ -142,38 +143,11 @@ JSON schema:
 """
 
 
-def extract_side(images, api_key: str, model: str) -> dict:
-    """images: list of (bytes, mime_type). Returns the JSON object read by Gemini."""
-    if not api_key:
-        raise GeminiError("Не задан GEMINI_API_KEY в настройках Render.")
-    parts = [{"text": GEMINI_PROMPT}]
-    for data, mime in images:
-        parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}})
-    body = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-    }
-    try:
-        resp = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            json=body,
-            timeout=120,
-        )
-    except Exception as exc:
-        raise GeminiError(f"Не удалось связаться с Gemini: {str(exc)[:120]}")
-    if resp.status_code == 429:
-        raise GeminiError("Лимит бесплатного Gemini на сейчас исчерпан. Попробуйте через несколько минут.")
-    if resp.status_code != 200:
-        try:
-            message = resp.json()["error"]["message"]
-        except Exception:
-            message = resp.text
-        hint = ""
-        if "model" in str(message).lower():
-            hint = ("\nЕсли ошибка про модель, укажите актуальное название в Render → Environment: "
-                    "GEMINI_MODEL (подсказка о подходящей модели есть в тексте ошибки выше).")
-        raise GeminiError(f"Gemini вернул ошибку {resp.status_code}: {str(message)[:300]}{hint}")
+RETRY_PAUSES = (4, 10)          # seconds before the 2nd and 3rd attempt when Gemini is overloaded
+RETRY_STATUSES = (500, 502, 503, 504)
+
+
+def _parse_gemini_answer(resp) -> dict:
     try:
         text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
@@ -184,7 +158,63 @@ def extract_side(images, api_key: str, model: str) -> dict:
             raise ValueError("not an object")
         return data
     except Exception:
-        raise GeminiError("Не удалось разобрать ответ Gemini. Пришлите скриншоты ещё раз (лучше как файлы, без сжатия).")
+        raise GeminiError("Не удалось разобрать ответ Gemini. Пришлите скриншоты ещё раз "
+                          "(лучше как файлы, без сжатия).")
+
+
+def _error_for(status, message) -> GeminiError:
+    message = str(message)[:300]
+    if status in RETRY_STATUSES:
+        return GeminiError(f"Сервис Gemini сейчас перегружен или недоступен (ошибка {status}). Это обычно временно: "
+                           "подождите минуту и нажмите «✅ Готово» ещё раз.")
+    if status == 429:
+        return GeminiError("Лимит бесплатного Gemini на сейчас исчерпан. Попробуйте через несколько минут.")
+    hint = ""
+    if status in (400, 403, 404) and "model" in message.lower():
+        hint = ("\nЕсли ошибка про модель, укажите актуальное название в Render → Environment: "
+                "GEMINI_MODEL (подсказка о подходящей модели есть в тексте ошибки выше).")
+    return GeminiError(f"Gemini вернул ошибку {status}: {message}{hint}")
+
+
+def extract_side(images, api_key: str, model: str, fallbacks=()) -> dict:
+    """
+    images: list of (bytes, mime_type). Returns the JSON object read by Gemini.
+    Temporary overload (5xx) is retried; if a model keeps failing, the next one from `fallbacks` is tried.
+    """
+    if not api_key:
+        raise GeminiError("Не задан GEMINI_API_KEY в настройках Render.")
+    parts = [{"text": GEMINI_PROMPT}]
+    for data, mime in images:
+        parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}})
+    body = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+    }
+    last_error = None
+    for name in [model] + [m for m in fallbacks if m and m != model]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"
+        for attempt in range(len(RETRY_PAUSES) + 1):
+            if attempt:
+                time.sleep(RETRY_PAUSES[attempt - 1])
+            try:
+                resp = requests.post(url, headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                                     json=body, timeout=90)
+            except Exception as exc:
+                last_error = GeminiError(f"Не удалось связаться с Gemini: {str(exc)[:120]}")
+                continue
+            if resp.status_code == 200:
+                return _parse_gemini_answer(resp)
+            try:
+                message = resp.json()["error"]["message"]
+            except Exception:
+                message = resp.text
+            last_error = _error_for(resp.status_code, message)
+            if resp.status_code in RETRY_STATUSES:
+                continue                      # overloaded: wait and try the same model again
+            if resp.status_code in (404, 429):
+                break                         # this model is unavailable or out of quota: try the next one
+            raise last_error                  # wrong key / bad request: retrying will not help
+    raise last_error
 
 
 # ---------------------------------------------------------------- validation
