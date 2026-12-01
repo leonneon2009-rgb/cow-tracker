@@ -215,7 +215,9 @@ def extract_side(images, api_key: str, model: str, fallbacks=()) -> dict:
     last_error = None
     for name in names:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"
-        for attempt in range(len(RETRY_PAUSES) + 1):
+        # with spare models the first ones get only 2 attempts, the last model gets all of them
+        attempts = len(RETRY_PAUSES) + 1 if name == names[-1] else 2
+        for attempt in range(attempts):
             if attempt:
                 time.sleep(RETRY_PAUSES[attempt - 1])
             try:
