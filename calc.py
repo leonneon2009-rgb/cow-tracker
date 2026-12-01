@@ -162,6 +162,18 @@ def _parse_gemini_answer(resp) -> dict:
                           "(лучше как файлы, без сжатия).")
 
 
+def clean_model_name(raw: str) -> str:
+    """'  "models/gemini-x"  ' -> 'gemini-x'. Raises GeminiError if what is left is not a model name."""
+    name = str(raw or "").strip().strip("\"'`").strip()
+    if name.lower().startswith("models/"):
+        name = name[len("models/"):]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise GeminiError(f"Название модели выглядит неверно: «{str(raw)[:60]}». Нужно писать только само название, "
+                          "например gemini-3.8-flash: без пробелов, кавычек и слова models/. "
+                          "Проверьте GEMINI_MODEL (и GEMINI_FALLBACK_MODELS) в Render → Environment.")
+    return name
+
+
 def _error_for(status, message) -> GeminiError:
     message = str(message)[:300]
     if status in RETRY_STATUSES:
@@ -171,8 +183,9 @@ def _error_for(status, message) -> GeminiError:
         return GeminiError("Лимит бесплатного Gemini на сейчас исчерпан. Попробуйте через несколько минут.")
     hint = ""
     if status in (400, 403, 404) and "model" in message.lower():
-        hint = ("\nЕсли ошибка про модель, укажите актуальное название в Render → Environment: "
-                "GEMINI_MODEL (подсказка о подходящей модели есть в тексте ошибки выше).")
+        hint = ("\nЕсли ошибка про модель, проверьте GEMINI_MODEL в Render → Environment: только название, например "
+                "gemini-3.8-flash, без пробелов, кавычек и «models/» (подсказка о подходящей модели может быть "
+                "в тексте ошибки выше).")
     return GeminiError(f"Gemini вернул ошибку {status}: {message}{hint}")
 
 
@@ -190,8 +203,17 @@ def extract_side(images, api_key: str, model: str, fallbacks=()) -> dict:
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
     }
+    primary = clean_model_name(model)
+    names = [primary]
+    for m in fallbacks:
+        try:
+            cleaned = clean_model_name(m)
+        except GeminiError:
+            continue                          # ignore a broken fallback name
+        if cleaned not in names:
+            names.append(cleaned)
     last_error = None
-    for name in [model] + [m for m in fallbacks if m and m != model]:
+    for name in names:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"
         for attempt in range(len(RETRY_PAUSES) + 1):
             if attempt:
@@ -209,6 +231,8 @@ def extract_side(images, api_key: str, model: str, fallbacks=()) -> dict:
             except Exception:
                 message = resp.text
             last_error = _error_for(resp.status_code, message)
+            if resp.status_code in (400, 403, 404):
+                last_error = GeminiError(f"{last_error} (модель: {name})")
             if resp.status_code in RETRY_STATUSES:
                 continue                      # overloaded: wait and try the same model again
             if resp.status_code in (404, 429):
