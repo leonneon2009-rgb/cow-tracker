@@ -17,6 +17,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
 from bs4 import BeautifulSoup
 
+def _env_int(name, default):
+    """Integer setting; an empty or invalid value falls back to the default instead of crashing the bot."""
+    try:
+        return int(os.getenv(name, "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _env_str(name, default):
+    """Text setting; an empty value falls back to the default."""
+    return (os.getenv(name) or "").strip() or default
+
+
 # ---------------- SETTINGS ----------------
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -24,14 +37,14 @@ REDIS_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().rstrip("/")
 REDIS_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
 OWNER_ENV = os.getenv("OWNER_CHAT_ID", "").strip()          # optional
 PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
-PORT = int(os.getenv("PORT", "10000"))
-SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL_MINUTES", "30")) * 60
+PORT = _env_int("PORT", 10000)
+SCAN_INTERVAL = _env_int("SCAN_INTERVAL_MINUTES", 30) * 60
 
 BASE_URL = "https://kr-cowstats.com"
 GAMES_URL = f"{BASE_URL}/games_list"
 REQUEST_TIMEOUT = 20
 REQUEST_DELAY_SECONDS = 0.8
-MAX_GAMES_PER_SCAN = int(os.getenv("MAX_GAMES_PER_SCAN", "400"))
+MAX_GAMES_PER_SCAN = _env_int("MAX_GAMES_PER_SCAN", 400)
 # Which maps to scan. Several filters separated by "|"; "all" scans everything.
 _filter_raw = os.getenv("SCENARIO_FILTER", "World at War [x4]").strip()
 SCENARIO_FILTERS = (
@@ -42,36 +55,22 @@ HEADERS = {"User-Agent": "CallOfWarTracker/2.0 (personal tracking bot)"}
 
 # Games (by scenario text) whose appearance in the list should trigger a notification, e.g. x24 speed.
 WATCH_PATTERNS = [s.strip().casefold() for s in os.getenv("WATCH_PATTERN", "[x24]").split("|") if s.strip()]
-WATCH_INTERVAL = int(os.getenv("WATCH_INTERVAL_MINUTES", "5")) * 60
+WATCH_INTERVAL = _env_int("WATCH_INTERVAL_MINUTES", 5) * 60
 # What counts as "x4 games" in the "Игры сейчас" counter (same as the scan filter by default).
 X4_PATTERNS = SCENARIO_FILTERS or ["world at war [x4]"]
 WATCH_LABEL = " | ".join(s.strip() for s in os.getenv("WATCH_PATTERN", "[x24]").split("|") if s.strip())
 X4_LABEL = (" | ".join(s.strip() for s in _filter_raw.split("|") if s.strip())
             if SCENARIO_FILTERS else "World at War [x4]")
 
-GAME_CAPACITY = int(os.getenv("GAME_CAPACITY", "100"))             # default players per game, for the "N/100" display
+GAME_CAPACITY = _env_int("GAME_CAPACITY", 100)             # default players per game, for the "N/100" display
 # Different player limits per map: "pattern=number | pattern=number" (matched against the scenario name)
 CAPACITY_RULES = []
 for _part in os.getenv("CAPACITY_RULES", "[x24]=22").split("|"):
     _pat, _, _num = _part.rpartition("=")
     if _pat.strip() and _num.strip().isdigit():
         CAPACITY_RULES.append((_pat.strip().casefold(), int(_num)))
-FORCE_COOLDOWN = int(os.getenv("FORCE_COOLDOWN_SECONDS", "120"))   # min pause between manual scans
-MAX_USERS = int(os.getenv("MAX_USERS", "20"))                       # invited people, besides the owner
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
-# Spare models (stable Gemini IDs from Google's model list), used when the main one is overloaded or unavailable.
-GEMINI_FALLBACKS = ([m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "").split(",") if m.strip()]
-                    or ["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash"])
-CALC_COOLDOWN = int(os.getenv("CALC_COOLDOWN_SECONDS", "30"))      # pause between calculations in one chat
-CALC_DAILY_LIMIT = int(os.getenv("CALC_DAILY_LIMIT", "40"))        # calculations per chat per day (free Gemini limits)
-DEFAULT_SPEED = int(os.getenv("DEFAULT_GAME_SPEED", "4"))
-
-try:
-    import calc
-except Exception:          # the bot still works without the calculator file
-    calc = None
+FORCE_COOLDOWN = _env_int("FORCE_COOLDOWN_SECONDS", 120)   # min pause between manual scans
+MAX_USERS = _env_int("MAX_USERS", 20)                       # invited people, besides the owner
 
 WEBHOOK_PATH = "/tg"
 SECRET = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:40]
@@ -291,7 +290,7 @@ BTN_MAPS = "🗺 Карты"
 BTN_SCAN = "🔄 Проверить сейчас"
 BTN_STATUS = "ℹ️ Статус"
 BTN_ACCESS = "👥 Доступ"
-BTN_CALC = "⚔️ Калькулятор боя"
+BTN_GROUP = "📢 Уведомления в группу"
 
 # старые названия кнопок (чтобы прежняя клавиатура продолжала работать)
 LEGACY_BUTTONS = {"📋 Мои ники": BTN_LIST, "🗺 Карты игрока": BTN_MAPS}
@@ -302,7 +301,7 @@ MENU = {
         [{"text": BTN_ADD_ALLY}, {"text": BTN_DEL_ALLY}],
         [{"text": BTN_GAMES}, {"text": BTN_WATCH}],
         [{"text": BTN_LIST}, {"text": BTN_MAPS}],
-        [{"text": BTN_CALC}],
+        [{"text": BTN_GROUP}],
         [{"text": BTN_SCAN}, {"text": BTN_STATUS}],
     ],
     "resize_keyboard": True,
@@ -400,6 +399,7 @@ def remove_user(uid):
     for hash_name in ("nicks", "allis"):
         for tid in hgetall(K(uid, hash_name)):
             r("DEL", K(uid, f"seen:{tid}"))
+            r("DEL", fwd_key(uid, "a" if hash_name == "allis" else "n", tid))
     for name in ("nicks", "allis", "cur", "pending"):
         r("DEL", K(uid, name))
     r("SREM", "cow:watchers", uid)
@@ -417,8 +417,28 @@ def register_failure(reason):
                         f"Причина: {reason[:150]}\nБот продолжит пробовать.")
 
 
-def notify_match(owner, display, game, item):
-    send(
+def group_allowed(chat_id):
+    return r("SISMEMBER", "cow:groups", str(chat_id)) == 1
+
+
+def fwd_key(uid, kind, tid):
+    """Groups that also receive notifications about one tracked nick ('n') or alliance ('a')."""
+    return K(uid, f"fwd:{kind}:{tid}")
+
+
+def deliver(uid, text, route=None):
+    """Send to the person and to every approved group they chose for this nick/alliance."""
+    send(uid, text)
+    if not route:
+        return
+    kind, tid = route
+    for gid in r("SMEMBERS", fwd_key(uid, kind, tid)) or []:
+        if group_allowed(gid):
+            send(gid, text)
+
+
+def notify_match(owner, display, game, item, route=None):
+    deliver(
         owner,
         "🚨 Игрок найден в карте!\n\n"
         f"👤 {display}\n"
@@ -427,10 +447,11 @@ def notify_match(owner, display, game, item):
         f"🏳 Страна: {item['nation'] or 'не указана'}\n"
         f"🆔 Game ID: {item['id']}\n\n"
         f"🔗 {BASE_URL}/{item['id']}",
+        route,
     )
 
 
-def notify_alliance(owner, display, item, new_members):
+def notify_alliance(owner, display, item, new_members, route=None):
     members = item.get("members", [])
     lines = [
         "• " + m["nickname"] + (f" ({m['nation']})" if m.get("nation") else "")
@@ -438,7 +459,7 @@ def notify_alliance(owner, display, item, new_members):
     ]
     if len(new_members) > 15:
         lines.append(f"…и ещё {len(new_members) - 15}")
-    send(
+    deliver(
         owner,
         "🛡 Альянс найден в карте!\n\n"
         f"Альянс: {display}\n"
@@ -448,6 +469,7 @@ def notify_alliance(owner, display, item, new_members):
         f"👥 Игроков альянса в карте: {len(members)}\n\n"
         "Новые игроки:\n" + "\n".join(lines) + "\n\n"
         f"🔗 {BASE_URL}/{item['id']}",
+        route,
     )
 
 
@@ -537,7 +559,7 @@ def _scan():
             for gid, item in items.items():
                 if r("SADD", K(uid, f"seen:{nid}"), gid) == 1:
                     new_matches += 1
-                    notify_match(uid, display, gid, item)
+                    notify_match(uid, display, gid, item, ("n", nid))
         for aid, display in hgetall(K(uid, "allis")).items():
             key = (uid, aid)
             if key not in found_a:
@@ -555,7 +577,7 @@ def _scan():
                         new_members.append(mem)
                 if new_members:
                     new_matches += 1
-                    notify_alliance(uid, display, item, new_members)
+                    notify_alliance(uid, display, item, new_members, ("a", aid))
 
     r("SET", "cow:fails", "0")
     r("SET", "cow:last_ok", str(time.time()))
@@ -744,7 +766,7 @@ def check_new_games(silent=False):
     new = [g for g in games if r("SADD", "cow:seen_games", g["id"]) == 1]
     if not silent and new:
         for uid in r("SMEMBERS", "cow:watchers") or []:
-            if is_authorized(uid):
+            if is_authorized(uid) or group_allowed(uid):
                 notify_new_games(uid, new)
     return len(games)
 
@@ -822,7 +844,8 @@ def status_text(uid):
         f"Уведомления о новых играх {WATCH_LABEL}: {'вкл' if watch_enabled(uid) else 'выкл'}"
     )
     if is_owner(uid):
-        text += f"\nЛюдей с доступом (кроме вас): {len(hgetall('cow:users'))}"
+        text += (f"\nЛюдей с доступом (кроме вас): {len(hgetall('cow:users'))}"
+                 f"\nПодключённых групп: {r('SCARD', 'cow:groups') or 0}")
     if SCAN_LOCK.locked():
         text += "\n⏳ Сейчас идёт проверка"
     if error and int(r("GET", "cow:fails") or 0) > 0:
@@ -900,254 +923,167 @@ def redeem_invite(chat_id, user, code):
     return True
 
 
-WELCOME = (
-    "⚔️ Call of War Tracker\n\n"
-    "Я слежу за игроками (по нику) и за альянсами и присылаю уведомление, когда они появляются "
-    "в новой карте. Кнопка «📊 Игры сейчас» показывает, сколько игр x4 и x24 в списке, а «🔔 Новые игры x24» "
-    "включает уведомления о появлении новых игр.\n\n"
-    "Кнопка «⚔️ Калькулятор боя» считает исход боя по скриншотам двух стеков.\n\n"
-    "Пользуйтесь кнопками внизу. Чтобы добавить ник или альянс, нажмите нужную кнопку и отправьте "
-    "название (несколько: каждое с новой строки). Альянс пишите так же, как в колонке Alliance на сайте."
-)
+# ---------------- GROUPS: where tracking notifications can also be sent ----------------
+
+def group_title(gid):
+    return hgetall("cow:group_names").get(str(gid)) or f"Группа {gid}"
 
 
-# ---------------- BATTLE CALCULATOR (screenshots -> Gemini -> simulation) ----------------
-
-CALC_HELP = (
-    "Условия (необязательно) пишите в сообщении «готово …», например: готово x4 родина d+10\n"
-    "• x4 / x24 / x1: скорость игры (по умолчанию x4)\n"
-    "• родина: защитник у себя дома (+15% силы и −15% входящего урона), родина_а: то же для нападающего\n"
-    "• a+10 / d-20: доп. изменение силы нападающего / защитника, %\n"
-    "• ap15 / dp15: доп. защита от урона нападающего / защитника, %\n"
-    "Бонусы, которые видны на скриншотах («Combat influences»), уже учтены в цифрах."
-)
+def allow_group(chat):
+    gid = str(chat["id"])
+    r("SADD", "cow:groups", gid)
+    r("HSET", "cow:group_names", gid, (chat.get("title") or f"Группа {gid}")[:60])
 
 
-def calc_key(chat_id, user_id):
-    return f"cow:calc:{chat_id}:{user_id}"
+def deny_group(gid):
+    gid = str(gid)
+    r("SREM", "cow:groups", gid)
+    r("SREM", "cow:watchers", gid)
+    r("HDEL", "cow:group_names", gid)
 
 
-def calc_get(chat_id, user_id):
-    raw = r("GET", calc_key(chat_id, user_id))
-    return json.loads(raw) if raw else None
+def group_list_panel():
+    gids = sorted(r("SMEMBERS", "cow:groups") or [])
+    names = hgetall("cow:group_names")
+    if not gids:
+        return ("📢 Уведомления в группу\n\nПока нет подключённых групп.\n"
+                "Добавьте бота в группу: если это делает владелец, группа подключится сама, иначе владелец "
+                "должен отправить в группе /allow. Затем вернитесь сюда и выберите, о каких игроках "
+                "присылать уведомления.", None, gids)
+    rows = [[{"text": f"📢 {names.get(g) or 'Группа ' + g}"[:60], "callback_data": f"grp:{g}"}] for g in gids]
+    return "📢 Выберите группу:", {"inline_keyboard": rows}, gids
 
 
-def calc_put(chat_id, user_id, state):
-    r("SET", calc_key(chat_id, user_id), json.dumps(state), "EX", "900")
+def route_panel(uid, gid, many_groups=False):
+    nicks, allis = hgetall(K(uid, "nicks")), hgetall(K(uid, "allis"))
+    rows = []
+    for nid, display in sorted(nicks.items(), key=lambda kv: kv[1].casefold()):
+        on = r("SISMEMBER", fwd_key(uid, "n", nid), str(gid)) == 1
+        rows.append([{"text": f"{'✅' if on else '⬜'} 👤 {display}"[:60], "callback_data": f"rt:{gid}:n:{nid}"}])
+    for aid, display in sorted(allis.items(), key=lambda kv: kv[1].casefold()):
+        on = r("SISMEMBER", fwd_key(uid, "a", aid), str(gid)) == 1
+        rows.append([{"text": f"{'✅' if on else '⬜'} 🛡 {display}"[:60], "callback_data": f"rt:{gid}:a:{aid}"}])
+    if nicks or allis:
+        rows.append([{"text": "✅ Все", "callback_data": f"rta:{gid}:1"},
+                     {"text": "⬜ Никакие", "callback_data": f"rta:{gid}:0"}])
+    watch_on = r("SISMEMBER", "cow:watchers", str(gid)) == 1
+    rows.append([{"text": f"{'✅' if watch_on else '⬜'} 🔔 Новые игры {WATCH_LABEL}", "callback_data": f"rtw:{gid}"}])
+    if many_groups:
+        rows.append([{"text": "⬅️ Другая группа", "callback_data": "grp:list"}])
+    intro = ("Отметьте ✅ игроков и альянсы из вашего списка, о которых присылать уведомления в эту группу. "
+             "Вам они будут приходить как раньше."
+             if nicks or allis else
+             "В вашем списке пока нет ников и альянсов (кнопки «➕ Добавить ник» и «🛡 Добавить альянс»). "
+             "Ниже можно включить уведомления о новых играх.")
+    return f"📢 Группа «{group_title(gid)}»\n\n{intro}", {"inline_keyboard": rows}
 
 
-def calc_buttons():
-    return {"inline_keyboard": [[
-        {"text": "✅ Готово", "callback_data": "calc:done"},
-        {"text": "✖ Отмена", "callback_data": "calc:cancel"},
-    ]]}
+def show_group_panel(chat_id):
+    text, markup, *rest = group_list_panel()
+    gids = rest[0] if rest else []
+    if len(gids) == 1:
+        text, markup = route_panel(chat_id, gids[0])
+    return text, markup
 
 
-def calc_prompt(step):
-    if step == "A":
-        return ("⚔️ Калькулятор боя, шаг 1/2\n\n"
-                "Пришлите скриншоты НАПАДАЮЩЕГО стека:\n"
-                "• панель армии (с юнитами и HP)\n"
-                "• окно «Army Details»: таблица «Damage against type» (Attack / Defense) и раздел Units\n"
-                "Можно несколько фото, лучше файлом (без сжатия). Затем нажмите «✅ Готово».")
-    return ("⚔️ Калькулятор боя, шаг 2/2\n\n"
-            "Теперь скриншоты ЗАЩИЩАЮЩЕГОСЯ стека (те же два окна). Затем «✅ Готово».\n\n" + CALC_HELP)
-
-
-def calc_available(chat_id):
-    if calc is None:
-        send(chat_id, "Файл calc.py не найден рядом с main.py. Загрузите его в репозиторий на GitHub.")
-        return False
-    if not GEMINI_API_KEY:
-        send(chat_id, "Для чтения скриншотов нужен ключ Gemini: добавьте GEMINI_API_KEY в Render → Environment.")
-        return False
-    return True
-
-
-def calc_start(chat_id, user_id, rest=""):
-    if not calc_available(chat_id):
-        return
-    calc_put(chat_id, user_id, {"step": "A", "A": [], "B": [], "opts": rest or ""})
-    send(chat_id, calc_prompt("A"), calc_buttons())
-
-
-def calc_on_photo(chat_id, user_id, msg, private):
-    state = calc_get(chat_id, user_id)
-    if state is None:
-        if private:
-            send(chat_id, "Чтобы посчитать бой, нажмите «⚔️ Калькулятор боя».", menu(chat_id))
-        return
-    photos, doc = msg.get("photo"), msg.get("document") or {}
-    if photos:
-        item = {"id": photos[-1]["file_id"], "mime": "image/jpeg"}
-    elif str(doc.get("mime_type", "")).startswith("image/"):
-        item = {"id": doc["file_id"], "mime": doc["mime_type"]}
+def handle_group_callback(chat_id, message_id, kind, tid):
+    """Callbacks of the group settings screen (always from a private chat)."""
+    if kind == "grp":
+        if tid == "list":
+            text, markup, _ = group_list_panel()
+        elif group_allowed(tid):
+            text, markup = route_panel(chat_id, tid, many_groups=len(r("SMEMBERS", "cow:groups") or []) > 1)
+        else:
+            text, markup = "Эта группа больше не подключена.", None
     else:
-        return
-    step = state["step"]
-    if len(state[step]) >= 5:
-        send(chat_id, "Достаточно: на один стек принимаю до 5 изображений. Нажмите «✅ Готово».", calc_buttons())
-        return
-    state[step].append(item)
-    caption = (msg.get("caption") or "").strip()
-    if caption:
-        state["opts"] = (state.get("opts", "") + " " + caption).strip()
-    calc_put(chat_id, user_id, state)
-    send(chat_id, f"📷 Принято: {len(state[step])} (шаг {'1' if step == 'A' else '2'}/2). "
-                  "Ещё фото или «✅ Готово».", calc_buttons())
-
-
-def tg_download(file_id):
-    info = tg("getFile", file_id=file_id)
-    if not info or not info.get("file_path"):
-        raise RuntimeError("Telegram не отдал файл")
-    resp = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{info['file_path']}", timeout=60)
-    resp.raise_for_status()
-    return resp.content
-
-
-def calc_done(chat_id, user_id, extra=""):
-    state = calc_get(chat_id, user_id)
-    if state is None:
-        send(chat_id, "Нет начатого расчёта. Нажмите «⚔️ Калькулятор боя» или отправьте /calc.")
-        return
-    if extra:
-        state["opts"] = (state.get("opts", "") + " " + extra).strip()
-    step = state["step"]
-    if not state[step]:
-        send(chat_id, "Пока нет ни одного скриншота этого стека. Пришлите фото и нажмите «✅ Готово».",
-             calc_buttons())
-        return
-    if step == "A":
-        state["step"] = "B"
-        calc_put(chat_id, user_id, state)
-        send(chat_id, calc_prompt("B"), calc_buttons())
-        return
-    calc_run(chat_id, user_id, state)
-
-
-def calc_run(chat_id, user_id, state):
-    if r("SET", f"cow:calc_cd:{chat_id}", "1", "NX", "EX", str(CALC_COOLDOWN)) != "OK":
-        send(chat_id, f"Подождите около {CALC_COOLDOWN} секунд между расчётами и нажмите «✅ Готово» ещё раз.",
-             calc_buttons())
-        return
-    day_key = f"cow:calc_day:{chat_id}:{time.strftime('%Y%m%d', time.gmtime())}"
-    used = int(r("INCR", day_key) or 0)
-    if used == 1:
-        r("EXPIRE", day_key, "90000")
-    if used > CALC_DAILY_LIMIT:
-        send(chat_id, f"На сегодня лимит расчётов в этом чате исчерпан ({CALC_DAILY_LIMIT}). Он нужен, чтобы не "
-                      "упереться в бесплатный лимит Gemini. Попробуйте завтра.")
-        r("DEL", calc_key(chat_id, user_id))
-        return
-    send(chat_id, "⏳ Читаю скриншоты и считаю бой (до минуты)…")
-    sides = {}
-    try:
-        for label, title in (("A", "нападающего"), ("B", "защищающегося")):
-            images = [(tg_download(item["id"]), item["mime"]) for item in state[label]]
-            try:
-                raw = calc.extract_side(images, GEMINI_API_KEY, GEMINI_MODEL, GEMINI_FALLBACKS)
-                sides[label] = calc.normalize_side(raw)
-            except calc.GeminiError as exc:
-                send(chat_id, f"⚠️ Ошибка Gemini: {exc}", calc_buttons())
-                state["step"] = label
-                calc_put(chat_id, user_id, state)
-                return
-            except calc.CalcError as exc:
-                send(chat_id, f"⚠️ По скриншотам {title} не хватает данных: {exc}.\n"
-                              "Нажмите «✅ Готово» после добавления нужных скриншотов или начните заново: /calc.",
-                     calc_buttons())
-                state["step"] = label
-                calc_put(chat_id, user_id, state)
-                return
-        opts = calc.parse_options(state.get("opts", ""))
-        calc.apply_options(sides["A"], sides["B"], opts)
-        result = calc.simulate(sides["A"], sides["B"])
-        speed = opts["speed"] or DEFAULT_SPEED
-        send(chat_id, calc.format_result(sides["A"], sides["B"], result, speed))
-        r("DEL", calc_key(chat_id, user_id))
-    except calc.CalcError as exc:
-        send(chat_id, f"⚠️ {exc}")
-    except Exception:
-        log.exception("calc failed")
-        send(chat_id, "⚠️ Не получилось посчитать бой (ошибка бота). Попробуйте ещё раз: /calc.")
-
-
-def handle_calc_callback(cb, action):
-    message = cb.get("message") or {}
-    chat = message.get("chat") or {}
-    chat_id = chat.get("id")
-    user_id = (cb.get("from") or {}).get("id")
-    if chat_id is None or user_id is None:
-        return
-    group = chat.get("type") in ("group", "supergroup")
-    if not (group_allowed(chat_id) if group else is_authorized(chat_id)):
-        return
-    if action == "done":
-        calc_done(chat_id, user_id)
-    elif action == "cancel":
-        r("DEL", calc_key(chat_id, user_id))
-        tg("editMessageText", chat_id=chat_id, message_id=message.get("message_id"), text="✖ Расчёт отменён.")
-
-
-# ---------------- GROUPS ----------------
-
-def group_allowed(chat_id):
-    return r("SISMEMBER", "cow:groups", str(chat_id)) == 1
+        parts = tid.split(":")
+        gid = parts[0]
+        if not group_allowed(gid):
+            text, markup = "Эта группа больше не подключена.", None
+        else:
+            if kind == "rt" and len(parts) == 3:
+                _, k, target = parts
+                if k in ("n", "a") and hgetall(K(chat_id, "nicks" if k == "n" else "allis")).get(target):
+                    key = fwd_key(chat_id, k, target)
+                    if r("SISMEMBER", key, gid) == 1:
+                        r("SREM", key, gid)
+                    else:
+                        r("SADD", key, gid)
+            elif kind == "rta" and len(parts) == 2:
+                for k, hash_name in (("n", "nicks"), ("a", "allis")):
+                    for target in hgetall(K(chat_id, hash_name)):
+                        r("SADD" if parts[1] == "1" else "SREM", fwd_key(chat_id, k, target), gid)
+            elif kind == "rtw":
+                if r("SISMEMBER", "cow:watchers", gid) == 1:
+                    r("SREM", "cow:watchers", gid)
+                else:
+                    r("SADD", "cow:watchers", gid)
+                    r("SET", "cow:last_watch", "0")
+                    try:
+                        check_new_games(silent=True)     # games that already exist are not announced
+                    except Exception:
+                        pass
+            text, markup = route_panel(chat_id, gid, many_groups=len(r("SMEMBERS", "cow:groups") or []) > 1)
+    tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
 
 
 def handle_group_message(msg):
     chat = msg["chat"]
     chat_id = chat["id"]
-    user = msg.get("from") or {}
-    uid = user.get("id")
+    uid = (msg.get("from") or {}).get("id")
     me = (bot_username() or "").lower()
 
     for member in msg.get("new_chat_members") or []:
         if member.get("is_bot") and (member.get("username") or "").lower() == me:
             if uid is not None and is_owner(uid):
-                r("SADD", "cow:groups", str(chat_id))
-                send(chat_id, "✅ Группа подключена. Калькулятор боя: /calc\n"
-                              "Если бот не видит ваши фото, отправляйте их ответом (Reply) на его сообщение "
-                              "или отключите режим приватности бота в BotFather (/setprivacy → Disable).")
+                allow_group(chat)
+                send(chat_id, "✅ Группа подключена. Чтобы выбрать, о каких игроках присылать сюда уведомления, "
+                              "откройте личный чат с ботом и нажмите «📢 Уведомления в группу».")
             else:
-                send(chat_id, "Привет! Чтобы я работал в этой группе, владелец бота должен отправить здесь /allow.")
+                send(chat_id, "Привет! Чтобы я присылал сюда уведомления, владелец бота должен отправить "
+                              "здесь команду /allow.")
             return
+    left = msg.get("left_chat_member") or {}
+    if left.get("is_bot") and (left.get("username") or "").lower() == me:
+        deny_group(chat_id)
+        return
 
-    text = (msg.get("text") or msg.get("caption") or "").strip()
-    command, rest = "", ""
-    if text.startswith("/"):
-        head, _, rest = text.partition(" ")
-        name, _, target = head[1:].partition("@")
-        if target and target.lower() != me:
-            return                       # the command is addressed to another bot
-        command = name.lower()
+    text = (msg.get("text") or "").strip()
+    if not text.startswith("/"):
+        return
+    head = text.split()[0]
+    name, _, target = head[1:].partition("@")
+    if target and target.lower() != me:
+        return                               # the command is addressed to another bot
+    command = name.lower()
 
     if command in ("allow", "deny"):
         if uid is None or not is_owner(uid):
             send(chat_id, "Это может сделать только владелец бота.")
-            return
-        if command == "allow":
-            r("SADD", "cow:groups", str(chat_id))
-            send(chat_id, "✅ Группа подключена. Калькулятор боя: /calc")
+        elif command == "allow":
+            allow_group(chat)
+            send(chat_id, "✅ Группа подключена. Чтобы выбрать, о каких игроках присылать сюда уведомления, "
+                          "откройте личный чат с ботом и нажмите «📢 Уведомления в группу».")
         else:
-            r("SREM", "cow:groups", str(chat_id))
-            send(chat_id, "Группа отключена.")
-        return
-
-    if not group_allowed(chat_id):
-        if command in ("calc", "start", "menu"):
+            deny_group(chat_id)
+            send(chat_id, "Группа отключена, уведомления сюда больше не приходят.")
+    elif command in ("start", "menu", "help"):
+        if group_allowed(chat_id):
+            send(chat_id, "Эта группа подключена. Выбрать, о каких игроках присылать сюда уведомления, "
+                          "можно в личном чате с ботом: кнопка «📢 Уведомления в группу».")
+        else:
             send(chat_id, "Эта группа не подключена. Владелец бота: отправьте здесь /allow.")
-        return
-    if uid is None:
-        return
 
-    if command == "calc":
-        calc_start(chat_id, uid, rest)
-    elif msg.get("photo") or str((msg.get("document") or {}).get("mime_type", "")).startswith("image/"):
-        calc_on_photo(chat_id, uid, msg, private=False)
-    elif text.lower().startswith("готово") and calc_get(chat_id, uid):
-        calc_done(chat_id, uid, text[len("готово"):].strip())
+
+WELCOME = (
+    "⚔️ Call of War Tracker\n\n"
+    "Я слежу за игроками (по нику) и за альянсами и присылаю уведомление, когда они появляются "
+    "в новой карте. Кнопка «📊 Игры сейчас» показывает, сколько игр x4 и x24 в списке, а «🔔 Новые игры x24» "
+    "включает уведомления о появлении новых игр. Кнопка «📢 Уведомления в группу» позволяет дублировать "
+    "уведомления о выбранных игроках в группу, куда добавлен бот.\n\n"
+    "Пользуйтесь кнопками внизу. Чтобы добавить ник или альянс, нажмите нужную кнопку и отправьте "
+    "название (несколько: каждое с новой строки). Альянс пишите так же, как в колонке Alliance на сайте."
+)
 
 
 def handle_message(msg):
@@ -1158,9 +1094,8 @@ def handle_message(msg):
     if chat.get("type") != "private":
         return
     chat_id = chat["id"]
-    has_image = bool(msg.get("photo")) or str((msg.get("document") or {}).get("mime_type", "")).startswith("image/")
-    text = (msg.get("text") or msg.get("caption") or "").strip()
-    if not text and not has_image:
+    text = (msg.get("text") or "").strip()
+    if not text:
         return
     text = LEGACY_BUTTONS.get(text, text)
 
@@ -1181,16 +1116,6 @@ def handle_message(msg):
                       "Если он вам нужен, попросите владельца прислать ссылку-приглашение.")
         return
 
-    if has_image:
-        calc_on_photo(chat_id, chat_id, msg, private=True)
-        return
-    if command == "/calc" or text == BTN_CALC:
-        calc_start(chat_id, chat_id, text.partition(" ")[2] if command == "/calc" else "")
-        return
-    if text.lower().startswith("готово") and calc_get(chat_id, chat_id):
-        calc_done(chat_id, chat_id, text[len("готово"):].strip())
-        return
-
     pend_key = K(chat_id, "pending")
     if command in ("/start", "/menu", "/help"):
         r("DEL", pend_key)
@@ -1200,6 +1125,12 @@ def handle_message(msg):
     if text == BTN_ACCESS and is_owner(chat_id):
         r("DEL", pend_key)
         body_text, markup = access_panel()
+        send(chat_id, body_text, markup)
+        return
+
+    if text == BTN_GROUP:
+        r("DEL", pend_key)
+        body_text, markup = show_group_panel(chat_id)
         send(chat_id, body_text, markup)
         return
 
@@ -1313,14 +1244,14 @@ def handle_callback(cb):
     message = cb.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id")
     tg("answerCallbackQuery", callback_query_id=cb.get("id"))
-    data = cb.get("data") or ""
-    if data.startswith("calc:"):
-        handle_calc_callback(cb, data[5:])
-        return
     if chat_id is None or not is_authorized(chat_id):
         return
     kind, _, tid = (cb.get("data") or "").partition(":")
     message_id = message.get("message_id")
+
+    if kind in ("grp", "rt", "rta", "rtw"):
+        handle_group_callback(chat_id, message_id, kind, tid)
+        return
 
     if kind in ("inv", "ru"):
         if not is_owner(chat_id):
@@ -1360,6 +1291,7 @@ def handle_callback(cb):
             r("HDEL", hash_key, tid)
             r("HDEL", K(chat_id, "cur"), tid)
             r("DEL", K(chat_id, f"seen:{tid}"))
+            r("DEL", fwd_key(chat_id, "a" if kind == "dela" else "n", tid))
             text = f"🗑 Удалено: {display}"
         tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text)
     elif kind == "w":
