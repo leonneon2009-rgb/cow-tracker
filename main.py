@@ -925,6 +925,18 @@ def redeem_invite(chat_id, user, code):
 
 # ---------------- GROUPS: where tracking notifications can also be sent ----------------
 
+GROUP_HELP = (
+    "Команды в группе:\n"
+    "/x24: список текущих игр x24\n"
+    "/x4: список текущих игр x4\n"
+    "/games: сколько игр x4 и x24 сейчас\n"
+    "/x24on и /x24off: включить или выключить уведомления о новых играх x24 в этой группе "
+    "(для владельца и приглашённых пользователей бота).\n"
+    "Выбрать, о каких игроках присылать сюда уведомления, можно в личном чате с ботом: "
+    "кнопка «📢 Уведомления в группу»."
+)
+
+
 def group_title(gid):
     return hgetall("cow:group_names").get(str(gid)) or f"Группа {gid}"
 
@@ -986,6 +998,17 @@ def show_group_panel(chat_id):
     return text, markup
 
 
+def enable_group_watch(gid):
+    """Start x24 notifications for a group. Games that already exist are remembered silently first."""
+    count = None
+    try:
+        count = check_new_games(silent=True)
+    except Exception:
+        pass
+    r("SADD", "cow:watchers", str(gid))
+    return count
+
+
 def handle_group_callback(chat_id, message_id, kind, tid):
     """Callbacks of the group settings screen (always from a private chat)."""
     if kind == "grp":
@@ -1017,12 +1040,7 @@ def handle_group_callback(chat_id, message_id, kind, tid):
                 if r("SISMEMBER", "cow:watchers", gid) == 1:
                     r("SREM", "cow:watchers", gid)
                 else:
-                    r("SADD", "cow:watchers", gid)
-                    r("SET", "cow:last_watch", "0")
-                    try:
-                        check_new_games(silent=True)     # games that already exist are not announced
-                    except Exception:
-                        pass
+                    enable_group_watch(gid)
             text, markup = route_panel(chat_id, gid, many_groups=len(r("SMEMBERS", "cow:groups") or []) > 1)
     tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
 
@@ -1037,8 +1055,7 @@ def handle_group_message(msg):
         if member.get("is_bot") and (member.get("username") or "").lower() == me:
             if uid is not None and is_owner(uid):
                 allow_group(chat)
-                send(chat_id, "✅ Группа подключена. Чтобы выбрать, о каких игроках присылать сюда уведомления, "
-                              "откройте личный чат с ботом и нажмите «📢 Уведомления в группу».")
+                send(chat_id, "✅ Группа подключена.\n\n" + GROUP_HELP)
             else:
                 send(chat_id, "Привет! Чтобы я присылал сюда уведомления, владелец бота должен отправить "
                               "здесь команду /allow.")
@@ -1062,17 +1079,37 @@ def handle_group_message(msg):
             send(chat_id, "Это может сделать только владелец бота.")
         elif command == "allow":
             allow_group(chat)
-            send(chat_id, "✅ Группа подключена. Чтобы выбрать, о каких игроках присылать сюда уведомления, "
-                          "откройте личный чат с ботом и нажмите «📢 Уведомления в группу».")
+            send(chat_id, "✅ Группа подключена.\n\n" + GROUP_HELP)
         else:
             deny_group(chat_id)
             send(chat_id, "Группа отключена, уведомления сюда больше не приходят.")
     elif command in ("start", "menu", "help"):
         if group_allowed(chat_id):
-            send(chat_id, "Эта группа подключена. Выбрать, о каких игроках присылать сюда уведомления, "
-                          "можно в личном чате с ботом: кнопка «📢 Уведомления в группу».")
+            send(chat_id, "Эта группа подключена.\n\n" + GROUP_HELP)
         else:
             send(chat_id, "Эта группа не подключена. Владелец бота: отправьте здесь /allow.")
+    elif command in ("x24", "x4", "games", "x24on", "x24off"):
+        if not group_allowed(chat_id):
+            send(chat_id, "Эта группа не подключена. Владелец бота: отправьте здесь /allow.")
+            return
+        if command in ("x24on", "x24off"):
+            if uid is None or not is_authorized(uid):
+                send(chat_id, "Включать и выключать уведомления могут только пользователи бота "
+                              "(владелец и приглашённые).")
+            elif command == "x24on":
+                count = enable_group_watch(chat_id)
+                known = f" Сейчас в списке таких игр: {count}, о них не напомню." if count is not None else ""
+                send(chat_id, f"🔔 Уведомления о новых играх {WATCH_LABEL} в этой группе включены.{known}")
+            else:
+                r("SREM", "cow:watchers", str(chat_id))
+                send(chat_id, f"🔕 Уведомления о новых играх {WATCH_LABEL} в этой группе выключены.")
+            return
+        if r("SET", f"cow:grp_cd:{chat_id}", "1", "NX", "EX", "15") != "OK":
+            return                           # answers at most once per 15 seconds, so the group is not flooded
+        if command == "games":
+            send(chat_id, games_now_text()[0])
+        else:
+            send(chat_id, games_list_text("x4" if command == "x4" else "watch"))
 
 
 WELCOME = (
@@ -1414,6 +1451,16 @@ def main():
         r("DEL", "cow:watch24")
     except Exception:
         log.exception("migration")
+    try:
+        tg("setMyCommands", scope={"type": "all_group_chats"}, commands=[
+            {"command": "x24", "description": "Список текущих игр x24"},
+            {"command": "x4", "description": "Список текущих игр x4"},
+            {"command": "games", "description": "Сколько игр x4 и x24 сейчас"},
+            {"command": "x24on", "description": "Включить уведомления о новых играх x24"},
+            {"command": "x24off", "description": "Выключить уведомления о новых играх x24"},
+        ])
+    except Exception:
+        log.exception("setMyCommands")
     threading.Thread(target=scan_loop, daemon=True).start()
     threading.Thread(target=watch_loop, daemon=True).start()
     if PUBLIC_URL:
