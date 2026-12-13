@@ -928,8 +928,6 @@ def redeem_invite(chat_id, user, code):
 GROUP_HELP = (
     "Команды в группе:\n"
     "/x24: список текущих игр x24\n"
-    "/x4: список текущих игр x4\n"
-    "/games: сколько игр x4 и x24 сейчас\n"
     "/x24on и /x24off: включить или выключить уведомления о новых играх x24 в этой группе "
     "(для владельца и приглашённых пользователей бота).\n"
     "Выбрать, о каких игроках присылать сюда уведомления, можно в личном чате с ботом: "
@@ -1088,7 +1086,7 @@ def handle_group_message(msg):
             send(chat_id, "Эта группа подключена.\n\n" + GROUP_HELP)
         else:
             send(chat_id, "Эта группа не подключена. Владелец бота: отправьте здесь /allow.")
-    elif command in ("x24", "x4", "games", "x24on", "x24off"):
+    elif command in ("x24", "x24on", "x24off"):
         if not group_allowed(chat_id):
             send(chat_id, "Эта группа не подключена. Владелец бота: отправьте здесь /allow.")
             return
@@ -1106,10 +1104,7 @@ def handle_group_message(msg):
             return
         if r("SET", f"cow:grp_cd:{chat_id}", "1", "NX", "EX", "15") != "OK":
             return                           # answers at most once per 15 seconds, so the group is not flooded
-        if command == "games":
-            send(chat_id, games_now_text()[0])
-        else:
-            send(chat_id, games_list_text("x4" if command == "x4" else "watch"))
+        send(chat_id, games_list_text("watch"))
 
 
 WELCOME = (
@@ -1454,8 +1449,6 @@ def main():
     try:
         tg("setMyCommands", scope={"type": "all_group_chats"}, commands=[
             {"command": "x24", "description": "Список текущих игр x24"},
-            {"command": "x4", "description": "Список текущих игр x4"},
-            {"command": "games", "description": "Сколько игр x4 и x24 сейчас"},
             {"command": "x24on", "description": "Включить уведомления о новых играх x24"},
             {"command": "x24off", "description": "Выключить уведомления о новых играх x24"},
         ])
