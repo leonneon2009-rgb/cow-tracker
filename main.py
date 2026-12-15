@@ -72,6 +72,8 @@ for _part in os.getenv("CAPACITY_RULES", "[x24]=22").split("|"):
 FORCE_COOLDOWN = _env_int("FORCE_COOLDOWN_SECONDS", 120)   # min pause between manual scans
 MAX_USERS = _env_int("MAX_USERS", 20)                       # invited people, besides the owner
 
+SELF_PING = _env_int("SELF_PING_MINUTES", 10) * 60        # 0 turns the self-ping off
+
 WEBHOOK_PATH = "/tg"
 SECRET = hashlib.sha256(BOT_TOKEN.encode("utf-8")).hexdigest()[:40]
 
@@ -1400,6 +1402,17 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def keepalive_loop():
+    """While the bot is awake it visits its own public address, so Render does not put it to sleep
+    when the external ping (cron-job.org) is switched off or fails."""
+    while True:
+        time.sleep(SELF_PING)
+        try:
+            requests.get(PUBLIC_URL + "/", headers=HEADERS, timeout=30)
+        except Exception:
+            log.warning("self-ping failed")
+
+
 def setup_webhook():
     for attempt in range(8):
         res = tg(
@@ -1458,6 +1471,8 @@ def main():
     threading.Thread(target=watch_loop, daemon=True).start()
     if PUBLIC_URL:
         threading.Thread(target=setup_webhook, daemon=True).start()
+        if SELF_PING > 0:
+            threading.Thread(target=keepalive_loop, daemon=True).start()
     else:
         threading.Thread(target=poll_loop, daemon=True).start()
     log.info("Call of War Tracker started on port %s", PORT)
