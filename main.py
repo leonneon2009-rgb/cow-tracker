@@ -46,7 +46,7 @@ REQUEST_TIMEOUT = 20
 REQUEST_DELAY_SECONDS = 0.8
 MAX_GAMES_PER_SCAN = _env_int("MAX_GAMES_PER_SCAN", 400)
 # Which maps to scan. Several filters separated by "|"; "all" scans everything.
-_filter_raw = os.getenv("SCENARIO_FILTER", "World at War [x4]").strip()
+_filter_raw = os.getenv("SCENARIO_FILTER", "World at War [x4] | Sleigh The World").strip()
 SCENARIO_FILTERS = (
     [] if _filter_raw.lower() in ("", "all", "*")
     else [s.strip().casefold() for s in _filter_raw.split("|") if s.strip()]
@@ -57,15 +57,16 @@ HEADERS = {"User-Agent": "CallOfWarTracker/2.0 (personal tracking bot)"}
 WATCH_PATTERNS = [s.strip().casefold() for s in os.getenv("WATCH_PATTERN", "[x24]").split("|") if s.strip()]
 WATCH_INTERVAL = _env_int("WATCH_INTERVAL_MINUTES", 5) * 60
 # What counts as "x4 games" in the "Игры сейчас" counter (same as the scan filter by default).
-X4_PATTERNS = SCENARIO_FILTERS or ["world at war [x4]"]
+X4_PATTERNS = ["world at war [x4]"]
+EVENT_PATTERNS = ["sleigh the world"]                       # event "[EVENT] Sleigh The World (75)"
+EVENT_LABEL = "[EVENT] Sleigh The World"
 WATCH_LABEL = " | ".join(s.strip() for s in os.getenv("WATCH_PATTERN", "[x24]").split("|") if s.strip())
-X4_LABEL = (" | ".join(s.strip() for s in _filter_raw.split("|") if s.strip())
-            if SCENARIO_FILTERS else "World at War [x4]")
+X4_LABEL = "World at War [x4]"
 
 GAME_CAPACITY = _env_int("GAME_CAPACITY", 100)             # default players per game, for the "N/100" display
 # Different player limits per map: "pattern=number | pattern=number" (matched against the scenario name)
 CAPACITY_RULES = []
-for _part in os.getenv("CAPACITY_RULES", "[x24]=22").split("|"):
+for _part in os.getenv("CAPACITY_RULES", "[x24]=22|sleigh the world=75").split("|"):
     _pat, _, _num = _part.rpartition("=")
     if _pat.strip() and _num.strip().isdigit():
         CAPACITY_RULES.append((_pat.strip().casefold(), int(_num)))
@@ -694,22 +695,26 @@ def games_now_text():
         return f"Не удалось получить список игр с сайта: {str(exc)[:150]}", None
     x4 = [g for g in games if game_matches(g, X4_PATTERNS)]
     x24 = [g for g in games if game_matches(g, WATCH_PATTERNS)]
+    event = [g for g in games if game_matches(g, EVENT_PATTERNS)]
     text = (
         f"📊 Игры сейчас (в списке сайта всего {len(games)})\n\n"
         + section_text(f"⚔️ {X4_LABEL}", x4) + "\n\n"
         + section_text(f"⏩ {WATCH_LABEL}", x24) + "\n\n"
+        + section_text(f"🎄 {EVENT_LABEL}", event) + "\n\n"
         "Список сайта обновляется с задержкой."
     )
     markup = {"inline_keyboard": [[
         {"text": "📋 Список x4", "callback_data": "g:x4"},
         {"text": "📋 Список x24", "callback_data": "g:watch"},
+    ], [
+        {"text": "📋 Список события", "callback_data": "g:event"},
     ]]}
     return text, markup
 
 
 def games_list_text(kind):
-    patterns = X4_PATTERNS if kind == "x4" else WATCH_PATTERNS
-    title = X4_LABEL if kind == "x4" else WATCH_LABEL
+    patterns, title = {"x4": (X4_PATTERNS, X4_LABEL), "event": (EVENT_PATTERNS, EVENT_LABEL)}.get(
+        kind, (WATCH_PATTERNS, WATCH_LABEL))
     try:
         games = [g for g in fetch_games_live() if game_matches(g, patterns)]
     except Exception as exc:
@@ -1343,7 +1348,7 @@ def handle_callback(cb):
         text, markup = watch_panel(chat_id, extra)
         tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
     elif kind == "g":
-        send(chat_id, games_list_text("x4" if tid == "x4" else "watch"), menu(chat_id))
+        send(chat_id, games_list_text(tid if tid in ("x4", "event") else "watch"), menu(chat_id))
     elif kind in ("maps", "mapsa"):
         hash_key = K(chat_id, "allis" if kind == "mapsa" else "nicks")
         display = hgetall(hash_key).get(tid)
