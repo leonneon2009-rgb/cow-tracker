@@ -38,7 +38,7 @@ REDIS_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip()
 OWNER_ENV = os.getenv("OWNER_CHAT_ID", "").strip()          # optional
 PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 PORT = _env_int("PORT", 10000)
-SCAN_INTERVAL = _env_int("SCAN_INTERVAL_MINUTES", 30) * 60
+SCAN_INTERVAL = _env_int("SCAN_INTERVAL_MINUTES", 10) * 60
 
 BASE_URL = "https://kr-cowstats.com"
 GAMES_URL = f"{BASE_URL}/games_list"
